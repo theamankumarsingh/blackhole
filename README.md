@@ -153,6 +153,19 @@ line and stops the frame loop.
 All shader sources are embedded with `include_str!`, and the blackbody LUT and starfield are
 procedural or embedded in WGSL, so the site makes no external asset requests.
 
+## Agent documentation
+
+- `AGENTS.md` is the canonical operating manual for coding agents: architecture,
+  exact data layouts, physics/rendering math, WebGPU pipeline rules, performance
+  controller behavior, testing, deployment, and change recipes.
+- `docs/agents/ARCHITECTURE.md`, `docs/agents/PHYSICS.md`,
+  `docs/agents/GPU_PIPELINE.md`, and `docs/agents/OPERATIONS.md` provide focused
+  subsystem writeups.
+- `.opencode/skills/blackhole-physics/SKILL.md`,
+  `.opencode/skills/blackhole-wgpu-pipeline/SKILL.md`, and
+  `.opencode/skills/blackhole-performance/SKILL.md` are reusable agent skills
+  for physics, GPU pipeline, and adaptive-performance work.
+
 ## Known limitations
 
 - Schwarzschild only. Kerr spin is a reserved uniform field and interface hook.
