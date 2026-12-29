@@ -1,4 +1,8 @@
 //! blackhole: browser-only relativistic black hole simulator.
 //!
-//! The initial scaffold holds the static shell and build configuration. The
-//! simulation modules are added in the following commits.
+//! Pure modules (layout, preset, physics, adaptive, camera, workgroup, shaders)
+//! build and test on the host. The WebGPU runtime is compiled for wasm32 only.
+
+pub mod layout;
+pub mod preset;
+pub mod workgroup;
