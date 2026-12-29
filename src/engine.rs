@@ -225,10 +225,25 @@ impl Engine {
 
         let (device, queue) = match adapter.request_device(&make_desc(wanted), None).await {
             Ok(pair) => pair,
-            Err(_) => adapter
-                .request_device(&make_desc(Features::empty()), None)
-                .await
-                .map_err(|e| format!("WebGPU device request failed: {e}"))?,
+            Err(_) => {
+                // Keep timestamp queries if optional f16/subgroup negotiation
+                // was what failed; the adaptive controller depends on them.
+                let mut fallback_features = Features::empty();
+                if timestamp_query {
+                    fallback_features |= Features::TIMESTAMP_QUERY;
+                }
+                let retry = adapter
+                    .request_device(&make_desc(fallback_features), None)
+                    .await;
+                match retry {
+                    Ok(pair) => pair,
+                    Err(_) if timestamp_query => adapter
+                        .request_device(&make_desc(Features::empty()), None)
+                        .await
+                        .map_err(|e| format!("WebGPU device request failed: {e}"))?,
+                    Err(e) => return Err(format!("WebGPU device request failed: {e}")),
+                }
+            }
         };
 
         let enabled = device.features();
@@ -867,7 +882,7 @@ impl Engine {
             .texture
             .create_view(&TextureViewDescriptor::default());
 
-        let ts_slot = self.timestamps.acquire();
+        let ts_slot = self.timestamps.acquire(tier.index);
         let ts_query_set = self.timestamps.query_set();
         let counter_slot = if compact && frame_index.is_multiple_of(COUNTER_SAMPLE_INTERVAL) {
             self.counters_ring.acquire()

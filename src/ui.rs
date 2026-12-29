@@ -1,50 +1,245 @@
-//! Settings drawer bindings. The drawer is hidden by default and uses plain
-//! DOM events so all rendering stays on the GPU frame loop.
+//! Footer bindings and an independent UI refresh loop.
+//!
+//! DOM work never runs inside the simulation render tick. The app publishes a
+//! small snapshot and the UI refreshes at the current simulation tier's cadence
+//! (30 or 60 fps) before simulation pacing, writing only values that changed.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
-use web_sys::{Event, EventTarget, HtmlInputElement, HtmlSelectElement};
+use web_sys::{Element, Event, EventTarget, HtmlElement, HtmlSelectElement};
 
+use crate::adaptive::{DEFAULT_TIER, TIERS};
+use crate::engine::COMPACTION_BYPASS_PIXELS;
 use crate::platform;
+use crate::workgroup::{pixels, WorkgroupSize, WG_8X8};
 
 #[derive(Clone, Debug)]
 pub struct UiState {
-    pub auto_optimize: bool,
+    pub adaptive_performance: bool,
     pub manual_tier: usize,
     pub telemetry_enabled: bool,
-    pub doppler_exp: f32,
-    pub drawer_open: bool,
-    pub reset_requested: bool,
-    pub auto_dirty: bool,
+    pub adaptive_dirty: bool,
     pub tier_dirty: bool,
-    pub doppler_dirty: bool,
 }
 
 impl Default for UiState {
     fn default() -> Self {
         Self {
-            auto_optimize: true,
-            manual_tier: crate::adaptive::DEFAULT_TIER,
+            adaptive_performance: true,
+            manual_tier: DEFAULT_TIER,
             telemetry_enabled: false,
-            doppler_exp: 4.0,
-            drawer_open: false,
-            reset_requested: false,
-            auto_dirty: false,
+            adaptive_dirty: false,
             tier_dirty: false,
-            doppler_dirty: false,
         }
+    }
+}
+
+/// Cheap copyable snapshot published by the render loop for the UI refresh.
+#[derive(Clone, Copy, Debug)]
+pub struct UiSnapshot {
+    pub tier_index: usize,
+    pub adaptive_performance: bool,
+    pub workgroup: WorkgroupSize,
+    pub probe_ran: bool,
+    pub counters: Option<[u32; 4]>,
+    pub gpu_ema_ms: Option<f32>,
+    pub timestamps_working: bool,
+    pub measured_fps: f32,
+}
+
+impl Default for UiSnapshot {
+    fn default() -> Self {
+        Self {
+            tier_index: DEFAULT_TIER,
+            adaptive_performance: true,
+            workgroup: WG_8X8,
+            probe_ran: false,
+            counters: None,
+            gpu_ema_ms: None,
+            timestamps_working: false,
+            measured_fps: 0.0,
+        }
+    }
+}
+
+struct TelemetryView {
+    performance_mode: HtmlElement,
+    performance_config: HtmlElement,
+    tier_select: HtmlSelectElement,
+    telemetry_toggle: HtmlElement,
+    rows: [Element; 5],
+    synced_tier: usize,
+    synced_adaptive: bool,
+    synced_telemetry: bool,
+    last_mode: String,
+    last_config: String,
+    last_rows: [String; 5],
+}
+
+impl TelemetryView {
+    fn new() -> Result<Self, wasm_bindgen::JsValue> {
+        let performance_mode = platform::by_id::<HtmlElement>("performance-mode")
+            .ok_or_else(|| wasm_bindgen::JsValue::from_str("missing performance-mode"))?;
+        let performance_config = platform::by_id::<HtmlElement>("performance-config")
+            .ok_or_else(|| wasm_bindgen::JsValue::from_str("missing performance-config"))?;
+        let tier_select = platform::by_id::<HtmlSelectElement>("tier-select")
+            .ok_or_else(|| wasm_bindgen::JsValue::from_str("missing tier-select"))?;
+        let telemetry_toggle = platform::by_id::<HtmlElement>("telemetry-toggle")
+            .ok_or_else(|| wasm_bindgen::JsValue::from_str("missing telemetry-toggle"))?;
+        let mut rows = Vec::with_capacity(5);
+        for id in [
+            "telemetry-tier",
+            "telemetry-workgroup",
+            "telemetry-compaction",
+            "telemetry-gpu",
+            "telemetry-fps",
+        ] {
+            rows.push(
+                platform::by_id::<Element>(id)
+                    .ok_or_else(|| wasm_bindgen::JsValue::from_str(&format!("missing {id}")))?,
+            );
+        }
+        let rows: [Element; 5] = rows
+            .try_into()
+            .map_err(|_| wasm_bindgen::JsValue::from_str("missing telemetry rows"))?;
+        Ok(Self {
+            performance_mode,
+            performance_config,
+            tier_select,
+            telemetry_toggle,
+            rows,
+            synced_tier: DEFAULT_TIER,
+            synced_adaptive: true,
+            synced_telemetry: false,
+            last_mode: String::new(),
+            last_config: String::new(),
+            last_rows: std::array::from_fn(|_| String::new()),
+        })
+    }
+
+    fn write_row(&mut self, index: usize, text: String) {
+        if self.last_rows[index] != text {
+            self.rows[index].set_text_content(Some(&text));
+            self.last_rows[index] = text;
+        }
+    }
+
+    fn sync(&mut self, snap: &UiSnapshot, state: &UiState) {
+        let tier_index = snap.tier_index.min(TIERS.len() - 1);
+        if self.synced_tier != tier_index {
+            self.tier_select.set_value(&tier_index.to_string());
+            self.synced_tier = tier_index;
+        }
+
+        let mode_text = if snap.adaptive_performance {
+            "ADAPTIVE PERFORMANCE"
+        } else {
+            "MANUAL PERFORMANCE"
+        };
+        if self.last_mode != mode_text {
+            self.performance_mode.set_text_content(Some(mode_text));
+            self.last_mode = mode_text.to_string();
+        }
+        let config_text = format!("[{}]", TIERS[tier_index].label);
+        if self.last_config != config_text {
+            self.performance_config.set_text_content(Some(&config_text));
+            self.last_config = config_text;
+        }
+
+        if self.synced_adaptive != snap.adaptive_performance {
+            platform::set_hidden("performance-config", !snap.adaptive_performance);
+            platform::set_hidden("tier-select", snap.adaptive_performance);
+            self.performance_mode
+                .set_attribute(
+                    "aria-pressed",
+                    if snap.adaptive_performance {
+                        "true"
+                    } else {
+                        "false"
+                    },
+                )
+                .ok();
+            self.synced_adaptive = snap.adaptive_performance;
+        }
+        if self.synced_telemetry != state.telemetry_enabled {
+            self.telemetry_toggle
+                .set_attribute(
+                    "aria-expanded",
+                    if state.telemetry_enabled {
+                        "true"
+                    } else {
+                        "false"
+                    },
+                )
+                .ok();
+            platform::set_hidden("telemetry", !state.telemetry_enabled);
+            self.synced_telemetry = state.telemetry_enabled;
+        }
+        if !state.telemetry_enabled {
+            return;
+        }
+
+        let tier = &TIERS[tier_index];
+        let mode = if snap.adaptive_performance {
+            "ADAPTIVE"
+        } else {
+            "MANUAL"
+        };
+        let tier_text = format!("{}  ({mode})", tier.label);
+
+        let workgroup_text = if snap.probe_ran {
+            format!(
+                "{}  ({} threads, probed)",
+                snap.workgroup,
+                snap.workgroup.area()
+            )
+        } else {
+            format!("{}  ({} threads)", snap.workgroup, snap.workgroup.area())
+        };
+
+        let compaction_text = if pixels(tier.width, tier.height) <= COMPACTION_BYPASS_PIXELS {
+            "Bypassed at this tier".to_string()
+        } else if let Some(c) = snap.counters {
+            let active = c[0];
+            let total = c[0].saturating_add(c[1]).saturating_add(c[2]);
+            if total > 0 {
+                format!(
+                    "{:.1}% active  ({} of {} rays)",
+                    active as f32 * 100.0 / total as f32,
+                    active,
+                    total
+                )
+            } else {
+                "Sampling".to_string()
+            }
+        } else {
+            "Sampling".to_string()
+        };
+
+        let gpu_text = match snap.gpu_ema_ms {
+            Some(ms) if snap.timestamps_working => format!("{ms:.2} ms  (GPU timestamp)"),
+            Some(ms) => format!("{ms:.2} ms  (EMA estimate)"),
+            None => "Waiting for sample".to_string(),
+        };
+        let fps_text = format!("{:.0}", snap.measured_fps);
+
+        self.write_row(0, tier_text);
+        self.write_row(1, workgroup_text);
+        self.write_row(2, compaction_text);
+        self.write_row(3, gpu_text);
+        self.write_row(4, fps_text);
     }
 }
 
 pub struct Ui {
     state: Rc<RefCell<UiState>>,
+    snapshot: Rc<RefCell<UiSnapshot>>,
+    view: RefCell<TelemetryView>,
+    last_refresh_ms: Cell<f64>,
     _closures: Vec<Closure<dyn FnMut(Event)>>,
-    synced_tier: usize,
-    synced_auto: bool,
-    synced_telemetry: bool,
 }
 
 fn listen<F>(
@@ -65,53 +260,29 @@ where
     Ok(closure)
 }
 
-fn read_target_input(event: &Event) -> Option<HtmlInputElement> {
-    event
-        .target()
-        .and_then(|t| t.dyn_into::<HtmlInputElement>().ok())
-}
-
-fn format_doppler(value: f32) -> String {
-    format!("{value:.1}")
-}
-
 impl Ui {
     pub fn new() -> Result<Self, wasm_bindgen::JsValue> {
         let state = Rc::new(RefCell::new(UiState::default()));
+        let snapshot = Rc::new(RefCell::new(UiSnapshot::default()));
         let mut closures = Vec::new();
 
-        let settings_button = platform::by_id::<web_sys::HtmlElement>("settings-toggle")
-            .ok_or_else(|| wasm_bindgen::JsValue::from_str("missing settings-toggle"))?;
-        closures.push(listen(&settings_button, "click", &state, |s, _| {
-            s.drawer_open = !s.drawer_open;
-            platform::set_drawer_open(s.drawer_open);
+        let telemetry_toggle = platform::by_id::<HtmlElement>("telemetry-toggle")
+            .ok_or_else(|| wasm_bindgen::JsValue::from_str("missing telemetry-toggle"))?;
+        closures.push(listen(&telemetry_toggle, "click", &state, |s, _| {
+            s.telemetry_enabled = !s.telemetry_enabled;
+            platform::set_hidden("telemetry", !s.telemetry_enabled);
+            platform::set_attribute(
+                "telemetry-toggle",
+                "aria-expanded",
+                if s.telemetry_enabled { "true" } else { "false" },
+            );
         })?);
 
-        let close_button = platform::by_id::<web_sys::HtmlElement>("drawer-close")
-            .ok_or_else(|| wasm_bindgen::JsValue::from_str("missing drawer-close"))?;
-        closures.push(listen(&close_button, "click", &state, |s, _| {
-            s.drawer_open = false;
-            platform::set_drawer_open(false);
-        })?);
-
-        let backdrop = platform::by_id::<web_sys::HtmlElement>("drawer-backdrop")
-            .ok_or_else(|| wasm_bindgen::JsValue::from_str("missing drawer-backdrop"))?;
-        closures.push(listen(&backdrop, "click", &state, |s, _| {
-            s.drawer_open = false;
-            platform::set_drawer_open(false);
-        })?);
-
-        let auto_toggle = platform::by_id::<HtmlInputElement>("auto-optimize")
-            .ok_or_else(|| wasm_bindgen::JsValue::from_str("missing auto-optimize"))?;
-        closures.push(listen(&auto_toggle, "change", &state, |s, ev| {
-            let checked = read_target_input(&ev)
-                .map(|input| input.checked())
-                .unwrap_or(s.auto_optimize);
-            s.auto_optimize = checked;
-            s.auto_dirty = true;
-            if let Some(select) = platform::by_id::<HtmlSelectElement>("tier-select") {
-                select.set_disabled(checked);
-            }
+        let performance_mode = platform::by_id::<HtmlElement>("performance-mode")
+            .ok_or_else(|| wasm_bindgen::JsValue::from_str("missing performance-mode"))?;
+        closures.push(listen(&performance_mode, "click", &state, |s, _| {
+            s.adaptive_performance = !s.adaptive_performance;
+            s.adaptive_dirty = true;
         })?);
 
         let tier_select = platform::by_id::<HtmlSelectElement>("tier-select")
@@ -123,7 +294,7 @@ impl Ui {
                 .map(|select| select.value());
             if let Some(value) = value {
                 if let Ok(index) = value.parse::<usize>() {
-                    if index < crate::adaptive::TIERS.len() {
+                    if index < TIERS.len() {
                         s.manual_tier = index;
                         s.tier_dirty = true;
                     }
@@ -131,104 +302,38 @@ impl Ui {
             }
         })?);
 
-        let telemetry_toggle = platform::by_id::<HtmlInputElement>("telemetry-toggle")
-            .ok_or_else(|| wasm_bindgen::JsValue::from_str("missing telemetry-toggle"))?;
-        closures.push(listen(&telemetry_toggle, "change", &state, |s, ev| {
-            let checked = read_target_input(&ev)
-                .map(|input| input.checked())
-                .unwrap_or(s.telemetry_enabled);
-            s.telemetry_enabled = checked;
-            platform::set_hidden("telemetry", !checked);
-        })?);
-
-        let doppler = platform::by_id::<HtmlInputElement>("doppler-exp")
-            .ok_or_else(|| wasm_bindgen::JsValue::from_str("missing doppler-exp"))?;
-        closures.push(listen(&doppler, "input", &state, |s, ev| {
-            if let Some(input) = read_target_input(&ev) {
-                if let Ok(value) = input.value().trim().parse::<f32>() {
-                    if value.is_finite() {
-                        s.doppler_exp = value.clamp(0.0, 6.0);
-                        s.doppler_dirty = true;
-                    }
-                }
-            }
-        })?);
-        let doppler_commit = doppler.clone();
-        closures.push(listen(&doppler, "change", &state, move |s, ev| {
-            if let Some(input) = read_target_input(&ev) {
-                if let Ok(value) = input.value().trim().parse::<f32>() {
-                    if value.is_finite() {
-                        s.doppler_exp = value.clamp(0.0, 6.0);
-                        s.doppler_dirty = true;
-                    }
-                }
-                input.set_value(&format_doppler(s.doppler_exp));
-            } else {
-                doppler_commit.set_value(&format_doppler(s.doppler_exp));
-            }
-        })?);
-
-        let reset = platform::by_id::<web_sys::HtmlElement>("reset-view")
-            .ok_or_else(|| wasm_bindgen::JsValue::from_str("missing reset-view"))?;
-        closures.push(listen(&reset, "click", &state, |s, _| {
-            s.reset_requested = true;
-        })?);
+        let view = TelemetryView::new()?;
 
         Ok(Self {
             state,
+            snapshot,
+            view: RefCell::new(view),
+            last_refresh_ms: Cell::new(-1.0),
             _closures: closures,
-            synced_tier: crate::adaptive::DEFAULT_TIER,
-            synced_auto: true,
-            synced_telemetry: false,
         })
+    }
+
+    /// Called from the app's rAF callback before the simulation pacing gate.
+    /// Refreshes at the current simulation tier's target cadence (30 or 60
+    /// fps) using the same 3 ms rAF jitter tolerance as the simulation pacing
+    /// gate, while event handlers keep controls immediately responsive.
+    pub fn refresh(&self, interval_ms: f64, now_ms: f64) {
+        let gate = (interval_ms - 3.0).max(0.0);
+        let last = self.last_refresh_ms.get();
+        if last >= 0.0 && now_ms - last < gate {
+            return;
+        }
+        self.last_refresh_ms.set(now_ms);
+        let snap = *self.snapshot.borrow();
+        let state = self.state.borrow();
+        self.view.borrow_mut().sync(&snap, &state);
     }
 
     pub fn state(&self) -> Rc<RefCell<UiState>> {
         self.state.clone()
     }
 
-    /// Keep the drawer controls in sync with controller state.
-    pub fn sync_controls(&mut self, tier_index: usize) {
-        let (auto, telemetry) = {
-            let s = self.state.borrow();
-            (s.auto_optimize, s.telemetry_enabled)
-        };
-        if self.synced_tier != tier_index {
-            if let Some(select) = platform::by_id::<HtmlSelectElement>("tier-select") {
-                select.set_value(&tier_index.to_string());
-            }
-            self.synced_tier = tier_index;
-        }
-        if self.synced_auto != auto {
-            if let Some(input) = platform::by_id::<HtmlInputElement>("auto-optimize") {
-                input.set_checked(auto);
-            }
-            if let Some(select) = platform::by_id::<HtmlSelectElement>("tier-select") {
-                select.set_disabled(auto);
-            }
-            self.synced_auto = auto;
-        }
-        if self.synced_telemetry != telemetry {
-            if let Some(input) = platform::by_id::<HtmlInputElement>("telemetry-toggle") {
-                input.set_checked(telemetry);
-            }
-            platform::set_hidden("telemetry", !telemetry);
-            self.synced_telemetry = telemetry;
-        }
-    }
-
-    pub fn update_telemetry(
-        &self,
-        tier: &str,
-        workgroup: &str,
-        compaction: &str,
-        gpu: &str,
-        fps: &str,
-    ) {
-        platform::set_text("telemetry-tier", tier);
-        platform::set_text("telemetry-workgroup", workgroup);
-        platform::set_text("telemetry-compaction", compaction);
-        platform::set_text("telemetry-gpu", gpu);
-        platform::set_text("telemetry-fps", fps);
+    pub fn snapshot(&self) -> Rc<RefCell<UiSnapshot>> {
+        self.snapshot.clone()
     }
 }

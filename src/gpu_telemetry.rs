@@ -26,6 +26,8 @@ pub struct FeatureReport {
 pub struct SharedGpuState {
     pub gpu_ms: Option<f32>,
     pub gpu_is_timestamp: bool,
+    /// Tier index whose frame produced the latest GPU timestamp sample.
+    pub gpu_tier_index: Option<usize>,
     /// Incremented whenever a fresh timestamp sample lands.
     pub gpu_sample_seq: u64,
     pub counters: Option<[u32; 4]>,
@@ -65,6 +67,7 @@ pub struct TimestampRing {
     query_set: Option<QuerySet>,
     resolve_buffer: Option<Buffer>,
     slots: Vec<ReadbackSlot>,
+    slot_tiers: Vec<Cell<Option<usize>>>,
     next_slot: usize,
     period_ns: f32,
     shared: SharedGpu,
@@ -77,6 +80,7 @@ impl TimestampRing {
                 query_set: None,
                 resolve_buffer: None,
                 slots: Vec::new(),
+                slot_tiers: Vec::new(),
                 next_slot: 0,
                 period_ns: 1.0,
                 shared,
@@ -94,6 +98,7 @@ impl TimestampRing {
             mapped_at_creation: false,
         });
         let mut slots = Vec::with_capacity(READBACK_RING_SIZE);
+        let mut slot_tiers = Vec::with_capacity(READBACK_RING_SIZE);
         for i in 0..READBACK_RING_SIZE {
             let label = format!("timestamp staging {i}");
             slots.push(new_slot(
@@ -102,11 +107,13 @@ impl TimestampRing {
                 8 * TIMESTAMP_QUERY_COUNT as u64,
                 Rc::new(Cell::new(false)),
             ));
+            slot_tiers.push(Cell::new(None));
         }
         Self {
             query_set: Some(query_set),
             resolve_buffer: Some(resolve_buffer),
             slots,
+            slot_tiers,
             next_slot: 0,
             period_ns: queue.get_timestamp_period(),
             shared,
@@ -117,11 +124,15 @@ impl TimestampRing {
         self.query_set.is_some()
     }
 
-    pub fn acquire(&mut self) -> Option<usize> {
+    pub fn acquire(&mut self, tier_index: usize) -> Option<usize> {
         if self.query_set.is_none() {
             return None;
         }
-        take_slot(&self.slots, &mut self.next_slot)
+        let slot = take_slot(&self.slots, &mut self.next_slot)?;
+        if let Some(tier) = self.slot_tiers.get(slot) {
+            tier.set(Some(tier_index));
+        }
+        Some(slot)
     }
 
     pub fn query_set(&self) -> Option<&QuerySet> {
@@ -155,6 +166,7 @@ impl TimestampRing {
         let shared = self.shared.clone();
         let period_ns = self.period_ns;
         let size = 8 * TIMESTAMP_QUERY_COUNT as u64;
+        let tier_index = self.slot_tiers.get(slot).and_then(|tier| tier.get());
 
         buffer
             .clone()
@@ -173,6 +185,7 @@ impl TimestampRing {
                             let mut state = shared.borrow_mut();
                             state.gpu_ms = Some(ms);
                             state.gpu_is_timestamp = true;
+                            state.gpu_tier_index = tier_index;
                             state.gpu_sample_seq = state.gpu_sample_seq.wrapping_add(1);
                         }
                     }

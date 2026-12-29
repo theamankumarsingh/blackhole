@@ -43,9 +43,10 @@ Normal startup (`app::run`):
    `init_error_detail(&error)`, return `Ok(())`.
 6. Log one console info line containing adapter/backend feature report.
 7. Create `Rc<RefCell<OrbitCamera>>` from `preset.camera_distance`, bind pointer
-   and wheel input, install `ResizeObserver` + window resize handlers, resize
-   canvas using the actual device `max_texture_dimension_2d`, build the `Ui`
-   and shared `UiState` handle, clone `SharedGpu`.
+   and wheel input, install `ResizeObserver` + window resize handlers publishing
+   canvas size into a shared `Rc<Cell<(u32, u32)>>`, resize canvas using the
+   actual device `max_texture_dimension_2d`, build `Ui` and its shared
+   `UiState`/`UiSnapshot` handles, clone `SharedGpu`.
 8. Construct `App`, wrap in `Rc<RefCell<_>>`, create the rAF closure, request the
    first frame, and `mem::forget(holder)` (intentional page-lifetime event-loop
    closure cycle).
@@ -72,21 +73,18 @@ request failure is not fatal: it retries with `Features::empty()`.
 ## 3. DOM/UI contract
 
 `index.html` owns all IDs the Rust code looks up. Keep IDs and expected element
-types in sync with `src/ui.rs` and `src/platform.rs`.
+types in sync with `src/ui.rs`.
 
 - Canvas: `#viewport` (`HtmlCanvasElement`)
-- Drawer: `#settings-toggle` (button), `#drawer-close` (button),
-  `#drawer-backdrop` (div), `#settings-drawer` (aside; class `drawer` or
-  `drawer open`; `aria-hidden`)
-- Auto toggle: `#auto-optimize` checkbox, checked by default
-- Tier select: `#tier-select` with 16 `<option>` values `0..15`, labels matching
-  `TIERS`, selected value 12, disabled initially because auto is on
-- Telemetry toggle: `#telemetry-toggle`; panel `#telemetry` hidden by default;
+- HUD: brand + GitHub link (`https://github.com/theamankumarsingh/blackhole`)
+- Footer left: `#telemetry-toggle` button (`aria-expanded`,
+  `aria-controls="telemetry"`), `#telemetry` panel hidden by default with
   text nodes `#telemetry-tier`, `#telemetry-workgroup`,
   `#telemetry-compaction`, `#telemetry-gpu`, `#telemetry-fps`
-- Experimental: `#doppler-exp` number input min 0 max 6 step 0.1 value 4.0;
-  `#spin-a` disabled placeholder min 0 max 0.998 step 0.01 value 0.00
-- Buttons: `#reset-view`
+- Footer right: `#performance-mode` button (`ADAPTIVE PERFORMANCE` /
+  `MANUAL PERFORMANCE`), `#performance-config` value showing `[<tier>]` in
+  adaptive mode, `#tier-select` select with 16 options values `0..15` matching
+  `TIERS`, selected `0`, hidden in adaptive and visible in manual mode
 - Overlay: `#unsupported` hidden `role="alert"`, text `#unsupported-detail`
 - `<noscript>` fallback
 
@@ -95,23 +93,22 @@ types in sync with `src/ui.rs` and `src/platform.rs`.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `auto_optimize` | true | Auto quality controller enabled |
-| `manual_tier` | 12 | Selected tier for manual mode |
+| `adaptive_performance` | true | Adaptive quality controller enabled |
+| `manual_tier` | 0 | Selected tier for manual mode |
 | `telemetry_enabled` | false | Show telemetry rows/update them |
-| `doppler_exp` | 4.0 | Experimental Doppler exponent |
-| `drawer_open` | false | Drawer visual state |
-| `reset_requested` | false | One-shot camera reset |
-| `auto_dirty` / `tier_dirty` / `doppler_dirty` | false | One-shot change flags |
+| `adaptive_dirty` / `tier_dirty` | false | One-shot change flags |
 
 The game loop consumes dirty flags at the start of `App::tick` and clears them,
 so the app loop remains the single writer of controller/preset/camera state.
-`Ui::sync_controls(tier_index)` runs every tick and reflects controller tier,
-auto checkbox/select disabled state, and telemetry visibility back to the DOM
-only when changed. Event handlers also update immediate visual state where
-needed (e.g. select disabled on auto toggle).
-
-Drawer accessibility state (`platform::set_drawer_open`) sets class, drawer
-`aria-hidden`, toggle `aria-expanded`, and backdrop `hidden`.
+DOM updates are decoupled from the render tick: the app writes a copyable
+`UiSnapshot` (tier index, adaptive flag, workgroup/probe, counters, GPU EMA,
+live-timestamp flag, measured FPS) into a shared cell. `Ui::refresh`
+runs at the start of every rAF before simulation pacing and refreshes at the
+current simulation tier cadence (30 fps tier -> 30 Hz UI, 60 fps tier -> 60 Hz
+UI) using the same 3 ms jitter tolerance as the simulation gate. Its
+`TelemetryView` caches all element references at startup, syncs footer controls
+and telemetry only when values change, and switches `performance-config` vs
+`tier-select` visibility with adaptive mode.
 
 ## 4. Input and camera data flow
 
@@ -149,54 +146,65 @@ Camera update happens before render each presented tick.
 `Ui`/`UiState`, canvas/shared GPU/max canvas dimension, input/resize closures
 (keep-alive), and timing/telemetry counters.
 
-Timing fields: `start_ms`, `last_render_ms`, `rendered_frames`,
-`ema_fallback_ms`, `last_gpu_seq`, `skip_gpu_samples`, `frames_in_window`,
-`window_start_ms`, `measured_fps`, `last_ui_update_ms`.
+Timing fields: `start_ms`, `last_render_ms`, `last_raf_ms`, display-refresh
+estimator fields (`display_period_ms`, `display_min_ms`, `display_samples`,
+`has_display_period`), `last_gpu_seq`, `frames_in_window`, `window_start_ms`,
+`measured_fps`, `pending_sweep`, plus `canvas_size: Rc<Cell<(u32, u32)>>`
+shared with resize handlers. `AdaptiveController` is created with
+`set_gpu_timing_available(engine.timestamps_enabled())`.
 
 `frame(now_ms)`:
 
 - If halted, return.
+- Call `ui.refresh(1000/current_tier.fps, now_ms)` first, before simulation
+  pacing, so UI updates match the simulation tier cadence and are prioritized.
+- Estimate display refresh period from rAF deltas (minimum over a 60-rAF
+  window; first delta/higher-refresh change adopted immediately) and pass it to
+  `controller.set_display_period_ms()`.
 - Initialize timing anchors on first call.
-- `interval = 1000 / current_tier.fps`; `gate = max(interval - 3, 0)`. Skip tick
-  until `now - last_render >= gate`. This lets a 30 fps tier render on every
-  other 60 Hz rAF and absorbs timestamp jitter up to 3 ms.
+- `interval = 1000 / current_tier.fps`; `gate = max(interval - 3, 0)`.
+- Skip tick until `now - last_render >= gate`. This lets a 30 fps tier render on
+  every other 60 Hz rAF and absorbs timestamp jitter up to 3 ms.
 - `tick(now_ms)` does the work; outer closure reschedules rAF if not halted.
 
 `tick(now_ms)` sequence:
 
 1. Compute `raw_dt_ms` and `paused_gap` (> 200 ms). Update `last_render_ms`.
-2. Apply UI dirty flags to controller/preset/camera before sampling controller
-   (so a manual tier change takes effect on this frame and resets adaptation
-   state).
-3. Snapshot shared GPU telemetry. Determine `timestamps_working` =
-   timestamp feature enabled && `gpu_is_timestamp` && sequence > 0.
-4. Feed controller:
-   - Timestamp mode: only feed when `gpu_sample_seq` advanced; skip if
-     `skip_gpu_samples > 0` (set by tier changes/transitions to avoid old-tier
-     timing samples), else `controller.on_gpu_sample(ms)`.
-   - Startup grace: if timestamps enabled but no sample yet and
-     `rendered_frames < 12`, wait instead of falling back.
-   - Fallback mode: clamp raw interval to [0.1, 250] ms, smooth with a 0.10 EMA,
-     feed that EMA (subject to skip counter). Fallback cannot see GPU headroom,
-     only paced frame interval/stalls.
-   - Pause gap: discard sample, clear fallback EMA/skip, resync last GPU seq.
-   - Any transition: clear fallback EMA and set skip=2.
-5. `ui.sync_controls(current_index)`.
-6. Camera `update(dt_seconds)` where `dt_seconds` is 0.016 on pause gap else
+2. Apply UI dirty flags to controller/preset/camera before sampling:
+   `adaptive_dirty` sets adaptive performance and `pending_sweep = enabled`;
+   `tier_dirty` selects manual tier and clears pending sweep; Doppler and reset
+   are applied as before.
+3. Snapshot shared GPU telemetry: `(seq, gpu_ms, gpu_is_timestamp,
+   gpu_tier_index)`. `timestamps_working` = timestamp feature enabled &&
+   `gpu_is_timestamp` && sequence > 0.
+4. Sampling:
+   - Pause gap: `controller.on_pause()`, resync last GPU seq.
+   - If adaptive performance and `pending_sweep`, call `controller.start_sweep()`
+     and clear pending. Initial linear climb starts at 144p and steps up the
+     MP/s-sorted tier list to the best fit, working with or without GPU
+     timestamps. Afterwards continuous frame-time monitoring steps one tier
+     down on sustained overload and one tier up when measured GPU frame-time
+     headroom allows, settling with hysteresis.
+   - Consume a fresh GPU sample only when `gpu_sample_seq` advanced AND
+     `gpu_tier_index == current_index` (stale old-tier timestamps after tier
+     transitions are filtered). Feed `controller.on_frame_sample(raw_dt_ms,
+     gpu_sample)` every tick; no transition skip frames are needed.
+5. Camera `update(dt_seconds)` where `dt_seconds` is 0.016 on pause gap else
    clamp raw dt to [0.001, 0.1] s; extract pose.
-7. Resize swapchain canvas to CSS size × DPR (clamped [1, 2], then texture
-   dimension limit) on every tick via `platform::resize_canvas`.
-8. Simulation `time_seconds = max((now - start_ms)/1000 * 2.0, 0.0)`.
-9. `engine.render(pose, &preset, tier, canvas_w, canvas_h, time_seconds)`.
-   `Skipped` returns before frame counters; hard error shows unsupported overlay
-   and returns.
-10. Presented frame counters + FPS window (500 ms).
-11. Telemetry DOM text update throttled to 250 ms and only when enabled.
+6. Read cached `(canvas_w, canvas_h)` from the resize handlers. No per-frame
+   layout queries or canvas backing writes occur in the render loop.
+7. Simulation `time_seconds = max((now - start_ms)/1000 * 2.0, 0.0)`.
+8. `engine.render(pose, &preset, tier, canvas_w, canvas_h, time_seconds)`.
+   `Skipped` publishes snapshot and returns before frame counters; hard error
+   shows unsupported overlay and returns.
+9. Presented frame counters + FPS window (500 ms).
+10. Publish `UiSnapshot`; the next tier-cadence `ui.refresh()` syncs controls
+    and telemetry only on changes. The render tick never touches DOM nodes.
 
-Telemetry labels are built in `App::update_telemetry`:
-`"<label>  (AUTO|MANUAL)"`, workgroup with thread count and `, probed` after
-probe ran, compaction percentage/total or bypass/sampling, GPU time with
-timestamp/fallback source, integer FPS.
+Telemetry labels are built in `ui.rs::TelemetryView::sync`:
+`"<label>  (ADAPTIVE|MANUAL)"`, workgroup with thread count and `, probed`
+after probe ran, compaction percentage/total or bypass/sampling, GPU time with
+timestamp/estimate source, integer FPS.
 
 ## 6. Engine frame graph
 

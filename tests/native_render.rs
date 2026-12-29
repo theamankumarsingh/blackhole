@@ -787,7 +787,7 @@ fn offscreen_pipeline_renders_on_native_vulkan() {
     let resources = build(&gpu, TextureFormat::Rgba8UnormSrgb);
 
     // 8x8 compaction path at a small tier (fast on software Vulkan).
-    let small_tier = TIERS[5]; // 480p @ 30, 854x480
+    let small_tier = TIERS[6]; // 480p @ 30, 854x480
     let compact = render_frame(&gpu, &resources, &small_tier, &preset, WG_8X8, true, 1.5);
     let (mean, max, nonblack, bright) = image_stats(&compact);
     eprintln!(

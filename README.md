@@ -35,8 +35,8 @@ The native offscreen pipeline test uses Vulkan when an adapter is available and 
 
 - Drag with a mouse or one finger to orbit the camera.
 - Scroll or pinch with two fingers to zoom.
-- Open `SETTINGS` for Auto-Optimize, manual tiers, telemetry, and the Doppler exponent.
-- The default tier is `1080p @ 30` with Auto-Optimize enabled.
+- Use the footer: left side toggles telemetry; right side toggles Adaptive/Manual Performance. Adaptive walks the MP/s-sorted tier list automatically; Manual exposes the tier selector. The top-right link opens the GitHub repository.
+- The simulation starts at `144p @ 30` with Adaptive Performance enabled and continuously adapts through the tier list with frame-time hysteresis.
 
 ## Physics
 
@@ -79,12 +79,12 @@ integrates Schwarzschild geodesics only.
 - `src/layout.rs`: `FrameUniforms`, `DispatchArgs`, binding constants, and target sizes.
 - `src/preset.rs`: `BlackHolePreset` and its default.
 - `src/physics.rs`: pure Rust reference formulas and invariant tests.
-- `src/adaptive.rs`: 16-tier throughput-sorted ladder and adaptive controller.
+- `src/adaptive.rs`: 16-tier MP/s-sorted quality list and continuous frame-time adaptive controller.
 - `src/camera.rs`: orbit camera state with smooth zoom and orbit easing.
 - `src/workgroup.rs`: workgroup selection and dispatch math.
 - `src/shaders.rs`: `include_str!` source assembly and Naga validation tests.
 - `src/engine.rs`, `src/gpu_telemetry.rs`, `src/app.rs`: wasm32 WebGPU runtime.
-- `src/ui.rs`, `src/input.rs`, `src/platform.rs`: DOM drawer, Pointer Events camera, resize helpers.
+- `src/ui.rs`, `src/input.rs`, `src/platform.rs`: footer DOM refreshed at the simulation tier cadence before simulation pacing, Pointer Events camera, cached resize helpers. The render loop publishes a small snapshot and never touches DOM nodes or queries layout each frame; footer surfaces avoid `backdrop-filter` over the live canvas.
 
 ## Performance engineering
 
@@ -116,8 +116,10 @@ integrates Schwarzschild geodesics only.
   shader fast path.
 - Timestamp results resolve into a ring of mapped readback buffers. Counter telemetry uses a
   second ring and is sampled every 15 frames. No frame blocks on a synchronous readback.
-  If timestamps are unavailable, the controller falls back to an EMA of paced rAF frame
-  intervals.
+  Runtime adaptation is driven by actual presented frame pacing (frames per second the user
+  actually sees) combined with GPU timestamp durations when available. If timestamps are
+  unavailable the same frame-pacing monitor still downgrades on lost frame rate and the visible
+  sweep trial-tests higher tiers.
 
 ## Adaptive quality ladder
 
@@ -140,13 +142,27 @@ integrates Schwarzschild geodesics only.
 | 14 | 4K @ 30 | 3840x2160 | 30 | 248.832 |
 | 15 | 4K @ 60 | 3840x2160 | 60 | 497.664 |
 
-The controller uses an EMA with alpha `0.15`.
+Adaptive performance walks the tier list sorted by increasing MP/s. On startup/enable it
+starts at `144p @ 30` and linearly climbs tiers (2 frames per probe, plus brief GPU-sample
+waits) until a tier fails, settling on the last tier that fit.
 
-- Downgrade: one tier after 8 consecutive samples with `ema_gpu_ms > budget_ms * 1.10`.
-- Upgrade: one tier after 50 consecutive samples where `capacity_mps * 0.80 > next.throughput_mps`.
-  `capacity_mps = width * height / (ema_gpu_ms * 1000)`.
-- An upgrade starts a 90-sample cooldown. Downgrades are still allowed during a cooldown.
-- The ladder clamps at tier 0 and tier 15.
+After that it stays continuously adaptive using frame time:
+
+- A rolling 8-sample normalized load window combines actual presented frame pacing and GPU
+  timestamp work time (clamped per sample so one hitch cannot trigger a change).
+- If average load exceeds `1.08` for 6 consecutive samples, it steps down one tier in the MP/s
+  list and keeps stepping down until stable.
+- If the window is healthy (`<= 1.05`) for 20 consecutive samples and extrapolated GPU time for
+  the next MP/s tier fits within 85% of its budget, it steps up one tier and keeps going until
+  it no longer fits. The 0.85 upgrade threshold vs 1.08 downgrade threshold gives hysteresis so
+  it settles without oscillating.
+- Without GPU timestamps it uses trial upgrades after 120 healthy frames; a failing trial steps
+  back down.
+- Manual mode exposes the full tier selector. UI cadence matches the current tier's fps.
+
+UI priority: UI is the highest priority and runs first in the rAF callback at the simulation
+tier cadence. Event handlers update controls immediately, DOM writes use cached references and
+changed-only updates, and simulation is never throttled by UI activity.
 
 ## Compatibility and deployment
 
@@ -182,8 +198,8 @@ procedural or embedded in WGSL, so the site makes no external asset requests.
   accuracy very close to the horizon and after long integrations.
 - The thin photon ring aliases at the lowest tiers (`144p` to `360p`). The adaptive ladder is
   intended to move most devices above those tiers when GPU headroom allows.
-- The EMA fallback measures paced frame intervals, not GPU execution time. It can downgrade
-  after stalls but cannot discover spare GPU headroom the way timestamp queries can.
+- Without GPU timestamps the linear search uses actual presented frame pacing; it cannot
+  measure spare GPU capacity directly, so fit decisions depend on paced frame timing.
 - `SHADER_F16` and subgroups are probed and enabled when available but are not used by shader
   fast paths in this build.
 - Bloom uses a fixed half-resolution target and one separable radius. It is tuned for a clean

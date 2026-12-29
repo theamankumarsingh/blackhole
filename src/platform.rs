@@ -41,12 +41,6 @@ pub fn set_text(id: &str, text: &str) {
     }
 }
 
-pub fn set_class(id: &str, class: &str) {
-    if let Some(el) = document().get_element_by_id(id) {
-        el.set_class_name(class);
-    }
-}
-
 pub fn set_attribute(id: &str, name: &str, value: &str) {
     if let Some(el) = document().get_element_by_id(id) {
         let _ = el.set_attribute(name, value);
@@ -128,15 +122,21 @@ pub struct ResizeHandles {
     pub _window_closure: Closure<dyn FnMut(Event)>,
 }
 
+/// Install resize observers that update the canvas backing size and publish the
+/// resulting pixel dimensions into `size`. The render loop reads the cached
+/// size instead of querying layout properties every frame.
 pub fn install_resize_handlers(
     canvas: &HtmlCanvasElement,
     max_dimension: Rc<Cell<u32>>,
+    size: Rc<Cell<(u32, u32)>>,
 ) -> Result<ResizeHandles, wasm_bindgen::JsValue> {
     let canvas_observer = canvas.clone();
     let cap_observer = max_dimension.clone();
+    let size_observer = size.clone();
     let observer_closure =
         Closure::<dyn FnMut(js_sys::Array, ResizeObserver)>::new(move |_entries, _observer| {
-            let _ = resize_canvas(&canvas_observer, cap_observer.get());
+            let dims = resize_canvas(&canvas_observer, cap_observer.get());
+            size_observer.set(dims);
         });
     let observer = ResizeObserver::new(observer_closure.as_ref().unchecked_ref())?;
     observer.observe(canvas);
@@ -144,7 +144,8 @@ pub fn install_resize_handlers(
     let canvas_window = canvas.clone();
     let cap_window = max_dimension;
     let window_closure = Closure::<dyn FnMut(Event)>::new(move |_event| {
-        let _ = resize_canvas(&canvas_window, cap_window.get());
+        let dims = resize_canvas(&canvas_window, cap_window.get());
+        size.set(dims);
     });
     window().add_event_listener_with_callback("resize", window_closure.as_ref().unchecked_ref())?;
 
@@ -153,23 +154,4 @@ pub fn install_resize_handlers(
         _observer_closure: observer_closure,
         _window_closure: window_closure,
     })
-}
-
-/// Set a drawer element class and accessibility attributes.
-pub fn set_drawer_open(open: bool) {
-    set_class(
-        "settings-drawer",
-        if open { "drawer open" } else { "drawer" },
-    );
-    set_attribute(
-        "settings-drawer",
-        "aria-hidden",
-        if open { "false" } else { "true" },
-    );
-    set_attribute(
-        "settings-toggle",
-        "aria-expanded",
-        if open { "true" } else { "false" },
-    );
-    set_hidden("drawer-backdrop", !open);
 }

@@ -27,7 +27,7 @@ Host tests:
 
 ```sh
 cargo test           # all tests including native Vulkan integration test
-cargo test --lib     # 43 pure-library tests (fast, ~ms)
+cargo test --lib     # 51 pure-library tests (fast, ~ms)
 ```
 
 Native offscreen pipeline test:
@@ -107,14 +107,16 @@ rescheduling.
 ### Controls not working / startup errors mentioning missing IDs
 
 `Ui::new` and `platform` look up exact IDs from `index.html`:
-`viewport`, `settings-toggle`, `drawer-close`, `drawer-backdrop`,
-`auto-optimize`, `tier-select`, `telemetry-toggle`, `telemetry`,
-`doppler-exp`, `reset-view`, and platform-only `settings-drawer`,
-`unsupported`, `unsupported-detail`, `telemetry-tier`,
-`telemetry-workgroup`, `telemetry-compaction`, `telemetry-gpu`,
-`telemetry-fps`. A renamed/removed element produces `missing ...` JS errors or
-silently disables behavior. Keep `style.css` classes `drawer`, `drawer open`,
-etc., consistent with `platform::set_drawer_open`.
+`viewport`, `telemetry-toggle`, `telemetry`, `performance-mode`,
+`performance-config`, `tier-select`, and platform-only `unsupported`,
+`unsupported-detail`, `telemetry-tier`, `telemetry-workgroup`,
+`telemetry-compaction`, `telemetry-gpu`, `telemetry-fps`. All are cached once
+by `Ui::new`; a renamed/removed element produces `missing ...` JS errors or
+silently disables behavior. `Ui::refresh()` (called at the start of every rAF
+before simulation pacing) only touches cached nodes when a formatted value
+changes; the render loop publishes `UiSnapshot` and reads the cached canvas
+size cell, never DOM layout. The old settings popup/drawer and experimental
+controls were removed to keep UI from affecting simulation compositing.
 
 ### Black screen / dark render
 
@@ -166,24 +168,56 @@ etc., consistent with `platform::set_drawer_open`.
 - `probe_ran` feature flag/telemetry "(... threads, probed)" appears once
   decision applied in `poll_probe`.
 
-### Adaptive tier oscillates or never upgrades
+### Adaptive tier oscillates or never adapts
 
-- Downgrade: after 8 consecutive EMA samples with
-  `ema_gpu_ms > budget_ms * 1.10` (one tier down; cooldown 20; downgrades allowed
-  during cooldown).
-- Upgrade: after 50 consecutive eligible samples where
-  `capacity_mps * 0.80 > next.throughput_mps`, with `ema <= budget*1.10`.
-  `capacity_mps = w*h / (ema_ms * 1000)` (MP/s). Cooldown 90 after upgrade; sample
-  starting inside cooldown never counts. Transition clears EMA/counters.
-- Manual mode updates EMA but never transitions; toggling auto clears EMA and
-  counters while keeping current tier; selecting manual tier clamps to 15 and
-  clears adaptation state.
-- Fallback (no timestamp data): uses paced rAF interval EMA alpha 0.10, clamp
-  [0.1, 250] ms; cannot discover GPU headroom beyond paced display interval and
-  can downgrade after stalls. App discards samples if gap >200 ms, starts
-  fallback after 12 rendered frames if timestamp feature enabled but no sample
-  arrived, and skips 2 samples after tier transitions or manual tier changes.
-- Invalid samples (NaN/inf/<=0) are ignored.
+- Controller starts at tier 0 (`144p @ 30`) with adaptive performance enabled.
+  The tier list is sorted by increasing MP/s. Adaptive walks this list
+  directly; Manual mode lets the footer selector choose any tier.
+- Initial climb: always starts at tier 0 and steps up one tier at a time. Each
+  probe measures 2 frames (plus waits for 2 GPU samples when timestamps
+  available, max 8 frames); probe fails if two frame samples exceed
+  `expected*1.15` or average GPU time exceeds budget. On failure it settles
+  back on the previous fitting tier (or tier 0 floor). Finishing enters
+  continuous monitoring. GPU timestamps are tagged with tier index so stale
+  old-tier samples after transitions are discarded without settle frames.
+- Continuous monitoring uses an 8-sample rolling window of clamped frame-time
+  load (presented frame interval + GPU timestamp work time when available).
+  - Performance decrease: average load above `1.08` for 6 consecutive samples
+    steps down one tier and keeps stepping down until stable.
+  - Performance increase: after 20 consecutive healthy samples (avg load
+    `<= 1.05`) with predicted next-tier GPU time `<= budget*0.85`, steps up one
+    tier and keeps stepping until no next tier fits. The 0.85/1.08 gap is
+    hysteresis; it settles without oscillating.
+  - No GPU timing: trial-step up after 120 healthy frames; failed trials step
+    back down.
+  - Tier 0 floor stays put on overload.
+- Manual mode updates GPU EMA/load telemetry but never transitions; toggling
+  adaptive performance or selecting a manual tier clears metrics and cancels
+  any climb.
+- Display-refresh quantization: the app estimates display period from rAF
+  deltas; expected paced interval uses the same 3 ms gate tolerance, so a 30 fps
+  tier on a 75 Hz display (40 ms cadence) is not detected as a slowdown.
+- Pause gap >200 ms calls `controller.on_pause()`, discarding transient timing
+  and restarting a partial probe measurement without changing tier.
+- Invalid samples (NaN/inf/<=0 frame or GPU) are ignored.
+
+### UI feels slow or lags at high simulation tiers
+
+- UI DOM updates run in `Ui::refresh(interval_ms, now_ms)` at the start of
+  every rAF before the simulation pacing gate, from cached element references
+  and a copyable `UiSnapshot`. UI cadence matches the current simulation tier
+  (30 fps tier -> 30 Hz UI, 60 fps tier -> 60 Hz UI) with the same 3 ms gate
+  tolerance; controls and telemetry sync only when values change. The render
+  tick never touches DOM and never queries layout (`clientWidth/Height` comes
+  from resize handlers). Event handlers update controls immediately.
+- Drawer/overlay CSS has no `backdrop-filter` blur over the live canvas and
+  uses opaque backgrounds; transitions are transform/opacity only.
+- UI is the highest priority: refresh runs before the simulation pacing gate at
+  the simulation tier cadence, event handlers update controls immediately, and
+  simulation is never throttled by UI activity. Simulation gets the remaining
+  frame budget dynamically; combined UI + simulation overruns show up in frame
+  pacing and trigger adaptation downward.
+- Telemetry text is rewritten only when a formatted value changes.
 
 ### Shader compile/validation failures
 
@@ -214,7 +248,9 @@ etc., consistent with `platform::set_drawer_open`.
 - f32 geodesic state limits accuracy near horizon/after long integration.
 - Photon ring aliasing at lowest tiers (144p–360p); adaptive ladder intended to
   raise capable devices.
-- EMA fallback cannot find GPU headroom; only timestamp telemetry can.
+- Without GPU timestamps upward discovery uses trial resolution steps after a
+  stable interval because paced frame intervals cannot reveal spare GPU
+  headroom directly; decreasing frame time still triggers downward steps.
 - SHADER_F16 and SUBGROUP are requested/reported but no fast shader paths exist.
 - Bloom uses fixed half-res target and one separable radius/sigma; stylized core
   glow, not physical lens bloom.
@@ -229,7 +265,7 @@ etc., consistent with `platform::set_drawer_open`.
 
 ## 6. Pre-handoff checklist for agents
 
-- [ ] `cargo test --lib` passes (43 tests currently).
+- [ ] `cargo test --lib` passes (51 tests currently).
 - [ ] If GPU code/shader/resources changed, `cargo test --test native_render`
       attempted (passes or skips cleanly with reason).
 - [ ] Updated Rust/WGSL parity tables/layouts/tests together.
