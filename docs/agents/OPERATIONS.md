@@ -141,12 +141,15 @@ etc., consistent with `platform::set_drawer_open`.
   `counters[0] + counters[1] + counters[2] == width * height` (for compaction
   pass) and `counters[3] == 0`.
 - Coarse classification must stay conservative: expanded band
-  `[0.97*r_isco, 1.03*r_out]`, near-plane margin `max(0.3*rs, 0.5*|v|*dt)`, and
-  strong-field trigger `r < 2.4*rs` (current or next). Tightening these can
-  produce false negatives (missing disk/deflection).
-- Compaction is bypassed when `pixels <= 640*360 = 230,400` (strict `>` to
-  enable). Tier 0–4 and tier 6 (360p@30 and 360p@60) bypass; 480p and above
-  compact. Telemetry displays "Bypassed at this tier". Only change
+  `[0.97*r_isco, 1.03*r_out]`, curvature-bounded near-plane margin
+  `max(0.02*rs, 2.0*accel*dt^2)` with
+  `r_min = max(min(r_curr,r_next) - 0.5*|v|*dt, 2.4*rs)`,
+  `accel = 1.5*rs*h2/r_min^5`, and strong-field trigger `r < 2.4*rs` (current
+  or next). Tightening these can produce false negatives (missing
+  disk/deflection); validate direct-vs-compact image parity when changing them.
+- Compaction is bypassed when `pixels <= MAX_PIXELS = 8,294,400` (strict `>` to
+  enable). All supported tiers 0–15 (through 4K) bypass; only resolutions above
+  4K would compact. Telemetry displays "Bypassed at this tier". Only change
   `COMPACTION_BYPASS_PIXELS` in `src/engine.rs`.
 - Counter readback only acquired when compaction active and frame index % 15 ==
   0; if all 4 ring slots pending sample skipped; telemetry shows "Sampling"
@@ -217,7 +220,8 @@ etc., consistent with `platform::set_drawer_open`.
   glow, not physical lens bloom.
 - Test blocking readback is native-test-only; runtime is asynchronous.
 - Coarse/fine constants are separate: coarse k from `frame.params.z` (.11), step
-  [0.02,2.5], max 96; fine k hardcoded .045, step [0.004,1.25], max 256.
+  [0.02,2.5], max 96; fine k = `mix(0.045, 0.16, smoothstep(2*rs, 6*rs, r))`,
+  step [0.004,3.0], max 256.
 - Workgroup probe only targets compact pass timing, not geodesic/full frame.
 - Some reserved fields/constants are intentionally defined but unused:
   `disk_thickness`, `pad0`, `pad1`, `spin_a`, `cam_forward.w`, `target.zw`,

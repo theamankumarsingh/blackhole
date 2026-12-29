@@ -62,11 +62,12 @@ Read first:
    Timeout/Other -> `Ok(Skipped)`; OutOfMemory -> Err.
 5. Acquire async rings: timestamp slot each frame; counter slot only if compact
    and frame_index % 15 == 0.
-6. Compaction path iff `pixels(tw,th) > COMPACTION_BYPASS_PIXELS` (`640*360`):
-   clear counters; compact compute dispatch 2D on active wg; finalize compute
-   `(1,1,1)`; geodesic indirect dispatch offset 0.
-   Else direct 2D geodesic dispatch (no counters clear/copy; telemetry says
-   bypassed).
+6. Compaction path iff `pixels(tw,th) > COMPACTION_BYPASS_PIXELS`
+   (`MAX_PIXELS`, i.e. above 4K; none of the supported tiers): clear counters;
+   compact compute dispatch 2D on active wg (workgroup-aggregated
+   counters/indices); finalize compute `(1,1,1)`; geodesic indirect dispatch
+   offset 0. Else direct 2D geodesic dispatch (all supported tiers 0–15; no
+   counters clear/copy; telemetry says bypassed).
 7. Bloom H and V always 8×8 workgroup over `(ceil(tw/2), ceil(th/2))` using
    preallocated targets `HDR -> bloom_a -> bloom_b`.
 8. Tonemap render pass draws 3 vertices to swapchain, clear black, timestamp end
@@ -85,14 +86,23 @@ bloom_h/bloom_v, tonemap render pipeline matching surface format.
 ## Compaction / indirect rules
 
 - Coarse pass classifies definitely absorbed/escaped pixels and writes HDR;
-  marks active pixels and stores linear index into `compact_indices` via
-  `atomicAdd(counters[0])`; absorbed/escaped use counters[1]/[2].
+  marks active pixels. Counters/indices are aggregated per workgroup with
+  shared atomics + `workgroupBarrier()`: `lid == 0` zeroes shared counters,
+  each active thread takes a local slot, then `lid == 0` reserves one global
+  range via `atomicAdd(counters[0], active_count)` and adds local
+  absorbed/escaped totals; after a second barrier active threads write
+  `compact_indices[base_active + slot]`. This avoids one global atomic per
+  pixel. All invocations (including out-of-bounds tail threads) must reach the
+  barriers—no early `return`.
 - `finalize_main` writes `dispatch_args.x = max(1, ceil(active/area))`, y=z=1,
   pad=0 (always >=1 workgroup).
 - Geodesic indirect linear id `wid.x * frame.flags.w + lid`; uses counters[0] as
   active count; decodes index `% dims.x`, `/ dims.x`.
-- Coarse expanded band `0.97*r_isco..1.03*r_out`; near-plane margin; strong
-  field `<2.4*rs`; conservative false positives only.
+- Coarse expanded band `0.97*r_isco..1.03*r_out`; curvature-bounded near-plane
+  margin `max(0.02*rs, 2.0*accel*dt^2)` with
+  `r_min = max(min(r_curr,r_next) - 0.5*|v|*dt, 2.4*rs)`,
+  `accel = 1.5*rs*h2/r_min^5`; strong field `<2.4*rs`; conservative false
+  positives only.
 
 ## Telemetry rules
 
@@ -121,5 +131,5 @@ bloom_h/bloom_v, tonemap render pipeline matching surface format.
    sRGB), `0.0` means non-sRGB (shader manually encodes). Native test uses
    `extra.w=1.0` with `Rgba8UnormSrgb` output.
 8. Keep `COUNTER_SAMPLE_INTERVAL=15`, `PROBE_FRAME_INDEX=3`,
-   `COMPACTION_BYPASS_PIXELS=640*360`, coarse/fine step constants aligned with
-   `AGENTS.md`.
+   `COMPACTION_BYPASS_PIXELS=MAX_PIXELS`, coarse/fine step constants aligned
+   with `AGENTS.md` (fine uses `fine_step`, k 0.045→0.16, max 3.0).

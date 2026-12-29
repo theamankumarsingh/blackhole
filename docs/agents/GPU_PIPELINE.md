@@ -132,8 +132,10 @@ Mesh-less ray workgroup selection:
 - Bloom always uses 8×8 workgroup regardless of ray workgroup.
 
 Compaction condition: `pixels(tw, th) > COMPACTION_BYPASS_PIXELS` where
-`COMPACTION_BYPASS_PIXELS = 640 * 360 = 230,400`. Strict `>`. Tiers 0–4 and 6
-(640×360 tiers) bypass; tiers 5 and 7–15 compact.
+`COMPACTION_BYPASS_PIXELS = MAX_PIXELS = 8,294,400` (4K). Strict `>`. Every
+supported tier 0–15 (through 4K) bypasses and uses the direct geodesic dispatch;
+only resolutions above 4K would compact. The compaction shaders remain built
+and are exercised by the native tests.
 
 ### Compaction pass details (`compact.wgsl`)
 
@@ -142,16 +144,24 @@ Coarse classification per pixel:
 - loop max `frame.flags.y = 96`:
   - if step exhausted -> active
   - step with `adaptive_step(r, rs, frame.params.z=0.11, 0.02, 2.5)` + RK4
-  - `r_next < 1.01*rs`: `atomicAdd(counters[1])`, store black HDR, return
-  - `r_next > escape_r`: `atomicAdd(counters[2])`, store sky HDR, return
+  - `r_next < 1.01*rs`: mark absorbed, store black HDR
+  - `r_next > escape_r`: mark escaped, store sky HDR
   - `r_curr < 2.4*rs || r_next < 2.4*rs`: active, break
   - expanded crossing band `[0.97*r_isco, 1.03*r_out]` sign-change check ->
     active, break
-  - near-plane margin check `margin = max(0.3*rs, 0.5*length(v)*dt)`,
-    cylindrical radius in expanded band -> active, break
+  - near-plane margin check
+    `r_min = max(min(r_curr,r_next) - 0.5*length(v)*dt, 2.4*rs)`,
+    `accel = 1.5*rs*h2/r_min^5`,
+    `margin = max(0.02*rs, 2.0*accel*dt*dt)`, cylindrical radius in expanded
+    band -> active, break
   - advance state/step
-- if active: `slot = atomicAdd(counters[0])`; `compact_indices[slot] =
-  gid.y * dims.x + gid.x`.
+- workgroup aggregation: zero shared atomic counters (`lid == 0`) +
+  `workgroupBarrier()`; after classification active threads take a local slot,
+  others increment local absorbed/escaped counters; barrier; `lid == 0`
+  reserves one contiguous global range with `atomicAdd(counters[0],
+  active_count)` and adds local absorbed/escaped totals once; barrier; active
+  threads write `compact_indices[base_active + slot] = gid.y*dims.x + gid.x`.
+  Global atomics are thus one per workgroup instead of one per pixel.
 
 `finalize_main` (1 thread):
 `dispatch_args.x = max(1, ceil(active_count / max(flags.w, 1)))`; y=z=1; pad=0.
@@ -161,8 +171,9 @@ kernel returns immediately when `linear >= active_count`).
 Indirect fine pass (`geodesic.wgsl`, `flags.x == 1`):
 `linear = wid.x * flags.w + lid`; return if `linear >= active_count`; decode
 index `% dims.x` / `/ dims.x`; bounds check; integrate `max_steps =
-flags.z=256` with `adaptive_step(r, rs, 0.045, 0.004, 1.25)`, exact disk band,
-composite with transmittance, break on capture/escape/opacity; store HDR.
+flags.z=256` with `fine_step(r, rs)` (`k = mix(0.045, 0.16, smoothstep(2*rs,
+6*rs, r))`, `dt = clamp(k*(r-0.8*rs), 0.004, 3.0)`), exact disk band, composite
+with transmittance, break on capture/escape/opacity; store HDR.
 
 Direct pass (`flags.x == 0`): same fine kernel dispatched 2D over active
 viewport; pixel = gid; no counter/compaction usage.
@@ -268,7 +279,8 @@ adapter without a browser; skip cleanly if no Vulkan adapter.
     409920, counters[3] = 0.
   - 854×480 compaction 16×16: max > 32, counter sum total.
   - 426×240 direct 8×8: max > 32, nonblack > 500.
-  - 1920×1080 compaction 8×8: max > 32.
+  - 1920×1080 compaction 8×8 (test explicitly exercises compaction even though
+    the engine currently bypasses it): max > 32.
 - Writes PPMs to `/tmp/opencode/blackhole_{854x480,426x240,1920x1080}.ppm`
   for visual inspection. Slow on software Vulkan; still validates.
 

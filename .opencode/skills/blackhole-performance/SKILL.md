@@ -93,11 +93,14 @@ downgrade fast, upgrade slow with 90-sample upgrade cooldown. Clamp at 0 and 15.
   passes, bracketed by 4 timestamps; requires `ms16 < ms8 * 0.97` (>=3% faster)
   else stays 8×8. Probe times coarse compact classification only, not full
   frame/geodesic. Decision applied asynchronously in next render's `poll_probe`.
-- Compaction active iff `pixels > 640*360 = 230,400` (strict). Tiers 0–4 and 6
-  bypass (direct geodesic dispatch); tiers 5 and 7–15 compact. Threshold single
-  constant `COMPACTION_BYPASS_PIXELS` in `src/engine.rs`; not runtime-adapted.
-  At low resolutions extra finalize/indirect overhead can outweigh saved fine
-  work.
+- Compaction active iff `pixels > MAX_PIXELS = 8,294,400` (strict). All
+  supported tiers 0–15 (through 4K) bypass (direct geodesic dispatch); only
+  resolutions above 4K would compact. Threshold single constant
+  `COMPACTION_BYPASS_PIXELS` in `src/engine.rs`; not runtime-adapted. With the
+  adaptive radius-dependent fine step, the direct path is faster and more
+  accurate at every supported tier; the coarse compaction pass aggregates
+  counters/indices per workgroup to avoid contended global atomics and keeps a
+  tighter curvature-bounded near-plane margin.
 - Counter sampling: compaction pages acquire counter readback slot when
   `frame_index % 15 == 0`; counters active/absorbed/escaped/reserved (slot 3
   must stay 0); telemetry shows active percentage
@@ -110,6 +113,10 @@ downgrade fast, upgrade slow with 90-sample upgrade cooldown. Clamp at 0 and 15.
 - HDR target preallocated 3840×2160, bloom 1920×1080; tier changes only alter
   active viewport/UV region (no texture reallocations). Canvas sharpness is
   independent: CSS size × DPR clamped [1,2] then max texture dimension.
+- Native Vulkan reference on an AMD Radeon Rembrandt iGPU (RADV), engine-selected
+  direct path, 8×8 workgroups: 1080p ray+post ≈ 9 ms/frame (~111 fps equivalent,
+  ~27% of the 30 fps budget); 4K ≈ 34 ms; 16×16 measured slower than 8×8, so the
+  probe keeps 8×8. Re-measure with timestamp queries after shader changes.
 
 ## Tuning procedure & tests
 

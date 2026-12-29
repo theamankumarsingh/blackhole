@@ -514,27 +514,29 @@ by increasing throughput (note 360p@60 comes after 480p@30 because
 
 | Tier | Label | Resolution | FPS | MP/s | Compaction? |
 | ---: | --- | --- | ---: | ---: | --- |
-| 0 | 144p @ 30 | 256×144 | 30 | 1.106 | bypass (`<=230400`) |
+| 0 | 144p @ 30 | 256×144 | 30 | 1.106 | bypass |
 | 1 | 144p @ 60 | 256×144 | 60 | 2.212 | bypass |
 | 2 | 240p @ 30 | 426×240 | 30 | 3.067 | bypass |
 | 3 | 240p @ 60 | 426×240 | 60 | 6.134 | bypass |
-| 4 | 360p @ 30 | 640×360 | 30 | 6.912 | bypass (`==230400`) |
-| 5 | 480p @ 30 | 854×480 | 30 | 12.298 | compaction |
-| 6 | 360p @ 60 | 640×360 | 60 | 13.824 | bypass (`==230400`) |
-| 7 | 540p @ 30 | 960×540 | 30 | 15.552 | compaction |
-| 8 | 480p @ 60 | 854×480 | 60 | 24.595 | compaction |
-| 9 | 720p @ 30 | 1280×720 | 30 | 27.648 | compaction |
-| 10 | 540p @ 60 | 960×540 | 60 | 31.104 | compaction |
-| 11 | 720p @ 60 | 1280×720 | 60 | 55.296 | compaction |
-| 12 | 1080p @ 30 | 1920×1080 | 30 | 62.208 | compaction (default) |
-| 13 | 1080p @ 60 | 1920×1080 | 60 | 124.416 | compaction |
-| 14 | 4K @ 30 | 3840×2160 | 30 | 248.832 | compaction |
-| 15 | 4K @ 60 | 3840×2160 | 60 | 497.664 | compaction (max) |
+| 4 | 360p @ 30 | 640×360 | 30 | 6.912 | bypass |
+| 5 | 480p @ 30 | 854×480 | 30 | 12.298 | bypass |
+| 6 | 360p @ 60 | 640×360 | 60 | 13.824 | bypass |
+| 7 | 540p @ 30 | 960×540 | 30 | 15.552 | bypass |
+| 8 | 480p @ 60 | 854×480 | 60 | 24.595 | bypass |
+| 9 | 720p @ 30 | 1280×720 | 30 | 27.648 | bypass |
+| 10 | 540p @ 60 | 960×540 | 60 | 31.104 | bypass |
+| 11 | 720p @ 60 | 1280×720 | 60 | 55.296 | bypass |
+| 12 | 1080p @ 30 | 1920×1080 | 30 | 62.208 | bypass (default) |
+| 13 | 1080p @ 60 | 1920×1080 | 60 | 124.416 | bypass |
+| 14 | 4K @ 30 | 3840×2160 | 30 | 248.832 | bypass |
+| 15 | 4K @ 60 | 3840×2160 | 60 | 497.664 | bypass (max) |
 
 Note: compaction condition is strict `pixels(tw, th) > COMPACTION_BYPASS_PIXELS`
-where `COMPACTION_BYPASS_PIXELS = 640 * 360 = 230,400`. Thus 640×360 itself
-bypasses; tiers 0–4 and 6 (all tiers whose pixels are <= 230,400) use direct 2D
-geodesic dispatch; tiers 5 and 7–15 use compaction.
+where `COMPACTION_BYPASS_PIXELS = MAX_PIXELS = 8,294,400`. Thus every
+supported tier (0–15, including 4K) uses the direct 2D geodesic dispatch,
+which is faster and more accurate now that the fine step adapts outside the
+strong field. The compaction shaders and pipelines remain built and validated
+by the native tests for future/very high resolutions.
 
 Controller constants:
 
@@ -602,7 +604,7 @@ of samples.
 
 | Constant | Value |
 | --- | --- |
-| `COMPACTION_BYPASS_PIXELS` | `640 * 360` = 230,400 |
+| `COMPACTION_BYPASS_PIXELS` | `MAX_PIXELS` = 8,294,400 |
 | `COARSE_MAX_STEPS` | 96 |
 | `FINE_MAX_STEPS` | 256 |
 | `COARSE_STEP_K` | 0.11 |
@@ -650,7 +652,7 @@ use f32). `compact_16`/`geodesic_16` pipelines are built only when
    `compact && frame_index % 15 == 0`.
 7. Encode:
 
-   **If compaction enabled** (`pixels > 230400`):
+   **If compaction enabled** (`pixels > MAX_PIXELS`; never for supported tiers):
    - Clear counters buffer.
    - Compact compute pass (timestamp start index 0): pipeline compact 8/16,
      bind group 0 globals, group 1 ray, dispatch
@@ -720,8 +722,11 @@ compact/geodesic sources. All sources are compile-time embedded via
 Bindings: group 0 frame/preset; group 1 binding 0 compact indices, 1 counters,
 2 dispatch args (declared here only), 3 HDR output storage.
 
-`compact_main(@builtin(global_invocation_id) gid)`:
+`compact_main(@builtin(global_invocation_id) gid, @builtin(local_invocation_index) lid)`:
 
+- Workgroup-local atomic counters (`local_active`, `local_absorbed`,
+  `local_escaped`) are zeroed by `lid == 0` followed by `workgroupBarrier()`;
+  all invocations (including out-of-bounds tail threads) reach every barrier.
 - Bounds check against `u32(frame.viewport.xy)`.
 - `dir = camera_ray(pixel)`, state `x = cam_pos.xyz`, `v = dir`,
   `h = cross(x, v)`, `h2 = dot(h, h)`.
@@ -734,24 +739,33 @@ Bindings: group 0 frame/preset; group 1 binding 0 compact indices, 1 counters,
     `dt = adaptive_step(r_curr, rs, coarse_k, 0.02, 2.5)`;
     `next = rk4_step(state, h2, rs, dt)`.
   - `r_next = length(next.x)`.
-  - If `r_next < 1.01 * rs`: `atomicAdd(&counters[1], 1)` (absorbed), store
-    `vec4(0,0,0,1)` to HDR, return.
-  - If `r_next > escape_r`: `atomicAdd(&counters[2], 1)` (escaped), store
-    `vec4(sky_color(normalize(next.v)), 1)` to HDR, return.
+  - If `r_next < 1.01 * rs`: mark absorbed and store `vec4(0,0,0,1)` to HDR.
+  - If `r_next > escape_r`: mark escaped and store
+    `vec4(sky_color(normalize(next.v)), 1)` to HDR.
   - If `r_curr < 2.4*rs || r_next < 2.4*rs`: mark active, break (strong
     field needs fine integration).
   - Plane crossing: if `y_prev * y_curr <= 0 && y_prev != y_curr`, compute
     `t = -y_prev / (y_curr - y_prev)`, `x_hit = mix(x_prev, next.x, t)`,
     `r_hit = length(x_hit)`; if `disk_lo <= r_hit <= disk_hi`, mark active,
     break.
-  - Near-plane safety: `speed = length(state.v)`,
-    `margin = max(0.3*rs, 0.5*speed*dt)`;
-    `near_plane = abs(y_prev) < margin || abs(y_curr) < margin`; compute
-    cylindrical radii `length(xz)` for prev/next and test coarse band
+  - Near-plane safety: `speed = length(state.v)`;
+    `r_min = max(min(r_curr, r_next) - 0.5*speed*dt, 2.4*rs)`;
+    `accel = 1.5*rs*h2 / r_min^5`;
+    `margin = max(0.02*rs, 2.0*accel*dt*dt)` (bounds the curvature bow of
+    the segment); `near_plane = abs(y_prev) < margin || abs(y_curr) < margin`;
+    compute cylindrical radii `length(xz)` for prev/next and test coarse band
     `disk_lo..disk_hi`; if any in band, mark active, break.
-  - `state = next`, `step_idx += 1`.
-- After loop, if active: `slot = atomicAdd(&counters[0], 1)`;
-  `compact_indices[slot] = gid.y * dims.x + gid.x`.
+  - `state = next`, `r_curr = r_next`, `step_idx += 1`.
+- After the loop each invocation records its outcome locally; active
+  invocations take a slot via `atomicAdd(&local_active, 1)` (absorbed/escaped
+  add to their local counters). Barrier; `lid == 0` reserves one contiguous
+  range with a single global `base_active = atomicAdd(&counters[0], active_count)`
+  and adds the local absorbed/escaped totals to `counters[1]` / `counters[2]`
+  only when nonzero. Barrier; active invocations write
+  `compact_indices[base_active + slot] = gid.y * dims.x + gid.x`.
+  This aggregates global atomics per workgroup (one reservation per
+  workgroup instead of one per pixel), eliminating millions of contended
+  device-wide atomics per frame.
 
 Conservativeness: coarse pass writes final colors only for definitely
 absorbed/escaped rays; false positives (extra active rays) are harmless, false
@@ -789,9 +803,12 @@ Integration:
   (= 256).
 - `color = (0,0,0)`, `transmittance = 1`, `step_idx = 0`.
 - Loop up to 256:
-  - `r_curr = length(state.x)`;
-    `dt = adaptive_step(r_curr, rs, 0.045, 0.004, 1.25)` (fine **k = 0.045**,
-    min 0.004, max 1.25 — hardcoded here, unlike coarse k in uniforms).
+  - `r_curr` is carried across iterations (initialized to `length(state.x)`);
+    `dt = fine_step(r_curr, rs)` where
+    `blend = smoothstep(2*rs, 6*rs, r)`, `k = mix(0.045, 0.16, blend)`,
+    `dt = clamp(k*(r - 0.8*rs), 0.004, 3.0)`. The strong-field k stays 0.045
+    near the photon sphere; the long weak-field approach/escape legs use the
+    larger k and step ceiling to cut step counts.
   - `next = rk4_step(state, h2, rs, dt)`.
   - Disk crossing test `y_prev * y_curr <= 0 && y_prev != y_curr`:
     `t = -y_prev/(y_curr-y_prev)`, `x_hit = mix(state.x, next.x, t)`,
@@ -920,7 +937,9 @@ Adaptive step: `dt = clamp(k * (r - 0.8 * r_s), step_min, step_max)`.
 
 - Coarse pass: `k = frame.params.z = COARSE_STEP_K = 0.11`, `step_min = 0.02`,
   `step_max = 2.5`.
-- Fine pass: `k = 0.045`, `step_min = 0.004`, `step_max = 1.25`.
+- Fine pass: `k = mix(0.045, 0.16, smoothstep(2*rs, 6*rs, r))`,
+  `step_min = 0.004`, `step_max = 3.0` (strong-field k remains 0.045;
+  weak-field legs coarsen for fewer steps).
 
 Termination thresholds:
 
@@ -1064,16 +1083,22 @@ Goal: Keplerian shear, layered procedural noise periodic in azimuth.
   - Layer B: cells `280 x 140`, probability `0.22`, brightness `0.45`, seed `71.3`
 - `star_layer`:
   - `star_gain = clamp(preset.star_density, 0, 2)`; returns black if `<= 0`.
-  - `p = uv * (cells_x, cells_y)`; `cell = floor(p)`; loops 3×3 neighboring
-    cells `ox,oy in -1..1`.
+  - `p = uv * (cells_x, cells_y)`; `cell = floor(p)`; evaluates the current
+    cell plus an adjacent x/y edge cell only when the fractional coordinate is
+    within 0.04 of that edge (jitter <= 0.28 and Gaussian falloff make other
+    neighbors negligible).
   - Cell x wrapped: `cx = c.x - floor(c.x / cells_x)*cells_x`;
     `h = hash33(vec3(cx, c.y, seed))`; star exists if `h.x < clamp(prob,0,1)`.
   - `h2 = hash33(vec3(cx, c.y, seed + 19.19))`;
     `jitter = (h2.xy - 0.5) * 0.56`; `center = c + 0.5 + jitter`;
     `delta = p - center`; `falloff = exp(-dot(delta,delta) * 140.0)`;
     `temp = mix(2500.0, 12000.0, h.y)`;
-    `mag = (0.25 + 0.75 * pow(h.z, 3.0)) * brightness * star_gain`;
-    accumulates `blackbody_linear(temp) * (falloff * mag)`.
+    `mag = (0.25 + 0.75 * h.z^3) * brightness * star_gain`;
+    accumulates `star_color(temp) * (falloff * mag)`. `star_color` is a
+    piecewise cubic approximation of the blackbody LUT over 2500–12000 K
+    (split at 6500 K, max error <0.5%). It avoids dynamically indexing the
+    constant LUT inside the star loop, which is pathologically slow on some
+    drivers; the disk still uses the exact LUT.
 - Milky Way band: `band_normal = normalize((0.42, 0.78, -0.46))`;
   `lat = dot(d, band_normal)`; `band = exp(-(lat*lat)/0.055)`;
   `cloud = value_noise3(d*3.1 + (4.2,1.7,9.3))`;
@@ -1259,7 +1284,8 @@ Assertions:
 - Same tier compaction 16×16: `max > 32` and counter conservation.
 - 240p@30 (`TIERS[2]`, 426×240) direct 8×8, time 1.5: `max > 32`,
   `nonblack > 500`; writes `blackhole_426x240.ppm`.
-- 1080p@30 (`TIERS[12]`, 1920×1080) compaction 8×8: `max > 32`; writes
+- 1080p@30 (`TIERS[12]`, 1920×1080) compaction 8×8 (test calls the compaction
+  path explicitly even though the runtime bypasses it): `max > 32`; writes
   `blackhole_1920x1080.ppm`.
 
 The test can be slow on software Vulkan because it allocates 4K HDR + 1080p
@@ -1312,6 +1338,13 @@ Known limitations (also in README):
   shader fast paths.
 - Bloom fixed half-resolution target and one separable radius; tuned for clean
   core glow, not physical lens bloom.
+- The procedural sky uses a piecewise-cubic approximation of the blackbody LUT
+  for star colors (2500–12000 K, split at 6500 K, max error <0.5%) and prunes
+  star-cell neighbors to the current cell plus edge cells within 0.04 cell.
+  Disk colors still use the exact LUT.
+- Coarse compaction is retained and validated by native tests, but all
+  supported tiers currently bypass it because direct adaptive fine integration
+  is faster and more accurate; threshold is `MAX_PIXELS`.
 - Coarse classification is conservative by design; false positives cost work,
   false negatives are correctness bugs. Never tighten disk margins or
   near-plane margins without validating counter conservation/image coverage.
@@ -1351,12 +1384,13 @@ Common pitfalls / rules:
    validates.
 8. **Only alter `COMPACTION_BYPASS_PIXELS` in `src/engine.rs`** to change the
    crossover; do not hardcode a second threshold in shaders/UI. Current value
-   `640*360`; comparison is strict `>`.
+   `MAX_PIXELS` (4K); comparison is strict `>`, so every supported tier
+   bypasses compaction and only resolutions above 4K would compact.
 9. **Coarse vs fine constants differ** (coarse k .11 from uniforms with step
-   range .02–2.5; fine k .045 hardcoded in geodesic with range .004–1.25;
-   coarse max steps 96, fine max 256). Keep Rust constants (`engine.rs`) and
-   shader behavior aligned; `tests/native_render.rs` duplicates the hardcoded
-   0.11/96/256 frame values and pass sequencing.
+   range .02–2.5; fine k blends .045 → .16 via `smoothstep(2rs, 6rs, r)` in
+   geodesic with range .004–3.0; coarse max steps 96, fine max 256). Keep Rust
+   constants (`engine.rs`) and shader behavior aligned; `tests/native_render.rs`
+   duplicates the hardcoded 0.11/96/256 frame values and pass sequencing.
 10. **`doppler_exp` changes require `preset.sanitize()`** (app does this); UI
     clamps 0..6, shader reads preset value. `spin_a` must stay zero.
 11. **Color encoding condition is inverted from intuition**: `frame.extra.w =

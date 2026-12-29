@@ -230,10 +230,11 @@ One render call:
 5. Acquire async timestamp staging slot. If compaction path is active and frame
    index % 15 == 0, acquire counter staging slot.
 6. Encode:
-   - **Compaction path** (`tw*th > 640*360`): clear counters; pass 1 compact
-     dispatch on active workgroup; pass 2 finalize `(1,1,1)`; pass 3 geodesic
-     indirect dispatch at offset 0. Timestamp start write on compact pass.
-   - **Direct path** (`tw*th <= 640*360`, including tier 6 360p@60):
+   - **Compaction path** (`tw*th > MAX_PIXELS`, above 4K): clear counters;
+     pass 1 compact dispatch on active workgroup (workgroup-aggregated
+     counters); pass 2 finalize `(1,1,1)`; pass 3 geodesic indirect dispatch at
+     offset 0. Timestamp start write on compact pass.
+   - **Direct path** (`tw*th <= MAX_PIXELS`, all tiers 0–15 currently selected):
      geodesic direct 2D dispatch. Timestamp start write on geodesic pass.
    - Bloom H `(ceil(tw/2), ceil(th/2))` with workgroup 8×8, then bloom V.
    - Tonemap render pass draws fullscreen triangle to swapchain, timestamp end

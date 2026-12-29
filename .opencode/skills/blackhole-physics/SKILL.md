@@ -23,15 +23,17 @@ Read first:
   `clamp(k*(r - 0.8*rs), step_min, step_max)`.
   - Coarse pass: `k = frame.params.z` (= `COARSE_STEP_K = 0.11`), range
     `[0.02, 2.5]`, max `frame.flags.y = 96`.
-  - Fine pass: `k = 0.045` hardcoded, range `[0.004, 1.25]`, max
-    `frame.flags.z = 256`.
+  - Fine pass: `k = mix(0.045, 0.16, smoothstep(2*rs, 6*rs, r))`, range
+    `[0.004, 3.0]`, max `frame.flags.z = 256` (strong-field k stays 0.045).
 - Absorption `r_next < 1.01*rs`; escape `r_next > escape_r` where
   `escape_r = max(cam_dist*1.6, r_out*2.5, 12*rs)`. Photon sphere `1.5*rs`;
   critical impact parameter `1.5*sqrt(3)*rs`.
 - Disk crossing condition exactly `y_prev*y_curr <= 0 && y_prev != y_curr`,
   `t = -y_prev/(y_curr-y_prev)`, `x_hit = mix(prev, curr, t)`. Coarse uses
   expanded band `[0.97*r_isco, 1.03*r_out]` plus near-plane margin
-  `max(0.3*rs, 0.5*|v|*dt)`; fine uses exact `[r_isco, r_out]`.
+  curvature-bounded `margin = max(0.02*rs, 2.0*accel*dt^2)` with
+  `r_min = max(min(r_curr,r_next) - 0.5*|v|*dt, 2.4*rs)`,
+  `accel = 1.5*rs*h2/r_min^5`; fine uses exact `[r_isco, r_out]`.
 - Disk factors:
   - `beta = clamp(sqrt(rs/(2*max(r-rs,1e-4))), 0, .99)` (0.5 at ISCO r=3rs,
     rs=1)
@@ -55,6 +57,12 @@ Read first:
 - Disk procedural pattern and sky starfield/Milky Way constants are in
   `shaders/ray_common.wgsl`; exact layer frequencies/seeds/thresholds documented
   in `docs/agents/PHYSICS.md`. They are deterministic/procedural, no assets.
+- Star colors use `star_color(temp)`, a piecewise-cubic fit of the blackbody LUT
+  over 2500–12000 K (split at 6500 K, error <0.5%) instead of `blackbody_linear`
+  inside the star loop; dynamically indexing the const LUT in that loop is
+  pathologically slow on some drivers. Star layers evaluate only the current
+  cell plus edge neighbors when the sample is within 0.04 cell of a boundary.
+  Disk shading still uses the exact `blackbody_linear` LUT.
 - Bloom: 8×8 workgroup, tile 20×8, RADIUS=6 (13 taps), SIGMA=3.0, horizontal
   downsample 2×2 + threshold, vertical no downsample; normalize by sum of
   Gaussian weights. Preallocated 1920×1080 targets; active region half of tier.
@@ -81,7 +89,8 @@ Read first:
 
 - Coarse pass must be conservative: false positives harmless, false negatives
   are bugs. Do not shrink coarse band/near-plane margins without checking
-  counter conservation (`c0+c1+c2 == width*height`) and image coverage.
+  counter conservation (`c0+c1+c2 == width*height`) and image coverage; verify
+  direct-vs-compact image parity across camera poses when changing the margin.
 - Fine loop exhaustion adds no sky; unresolved rays remain dark (disk color
   accumulated before break is retained).
 - `disk_temperature` in Rust ignores its `rs` parameter intentionally; keep
@@ -89,5 +98,6 @@ Read first:
 - Do not tighten or reorder termination checks carelessly: coarse checks
   horizon/escape before strong-field/disk; fine checks disk crossing before
   horizon/escape.
-- `frame.params.z` is coarse k (0.11); fine k is hardcoded 0.045. Native test
-  duplicates these values.
+- `frame.params.z` is coarse k (0.11); fine k blends 0.045 → 0.16 via
+  `fine_step` (new max step 3.0). Native test duplicates frame flag max steps
+  (96/256) but not the k values.

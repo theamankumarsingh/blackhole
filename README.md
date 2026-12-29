@@ -96,13 +96,20 @@ integrates Schwarzschild geodesics only.
 - Ray-march shaders use tiled compute workgroups. The default is `8x8`. When device limits
   allow and `TIMESTAMP_QUERY` is available, a one-shot startup probe times a coarse dispatch
   at `8x8` and `16x16` and switches only if `16x16` is at least 3 percent faster.
-- Two-stage compaction runs a coarse classification pass, writes active pixel indices with
-  atomics, and dispatches the fine geodesic pass indirectly. Below `640x360` pixels (tiers up
-  to `360p`) the engine bypasses compaction and runs a direct 2D geodesic dispatch. At very
-  low resolutions the extra finalize pass and indirect dispatch overhead can outweigh the
-  saved fine steps, so the bypass threshold is kept as a single constant in `src/engine.rs`.
-  If a future profile shows a different crossover on a target device, only that constant
-  needs to change. The threshold is not runtime-adapted in this build.
+- The fine geodesic step adapts to radius: it keeps the original high-accuracy `k = 0.045`
+  near the photon sphere and coarsens smoothly toward `k = 0.16` on the weak-field approach
+  and escape legs, cutting step counts substantially without changing the physics.
+- The starfield approximates the blackbody LUT with a cheap piecewise cubic over the star
+  temperature range and avoids dynamically indexing the constant LUT in the star loop, which
+  is very slow on some drivers. Star neighborhoods are pruned conservatively from 3×3 cells
+  to the current cell plus edge neighbors only near a cell boundary.
+- Two-stage compaction runs a coarse classification pass, aggregates active indices per
+  workgroup to avoid contended global atomics, and dispatches the fine geodesic pass
+  indirectly. With the adaptive fine step, the direct 2D geodesic dispatch is faster and
+  more accurate at every supported tier through 4K, so all tiers currently bypass compaction
+  (`COMPACTION_BYPASS_PIXELS = MAX_PIXELS`); the compaction pipeline remains built and
+  validated by native tests. The bypass threshold is kept as a single constant in
+  `src/engine.rs` and is not runtime-adapted in this build.
 - Optional features are probed and requested only when the adapter reports them:
   `TIMESTAMP_QUERY`, `SHADER_F16`, and `SUBGROUP`. The current shaders use f32 math, so
   `SHADER_F16` and subgroups are feature-gated and reported but do not drive a separate
@@ -181,3 +188,8 @@ procedural or embedded in WGSL, so the site makes no external asset requests.
   fast paths in this build.
 - Bloom uses a fixed half-resolution target and one separable radius. It is tuned for a clean
   core glow rather than physically accurate lens bloom.
+- Star colors use a piecewise-cubic approximation of the blackbody LUT (<0.5% error over
+  2500–12000 K) to avoid slow dynamic LUT indexing inside the star loop; disk shading uses
+  the exact 64-entry LUT.
+- Coarse compaction is retained and validated by native tests, but all supported tiers
+  currently bypass it because the direct adaptive fine path is faster and more accurate.

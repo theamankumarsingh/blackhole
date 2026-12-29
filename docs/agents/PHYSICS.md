@@ -77,10 +77,13 @@ Where `r = length(x)` at the start of the step (the current state):
 | Pass | k | step_min | step_max | max steps |
 | --- | ---: | ---: | ---: | ---: |
 | Coarse (`compact.wgsl`) | `frame.params.z` = `COARSE_STEP_K` = 0.11 | 0.02 | 2.5 | `frame.flags.y` = 96 |
-| Fine (`geodesic.wgsl`) | 0.045 hardcoded | 0.004 | 1.25 | `frame.flags.z` = 256 |
+| Fine (`geodesic.wgsl`) | `mix(0.045, 0.16, smoothstep(2*rs, 6*rs, r))` | 0.004 | 3.0 | `frame.flags.z` = 256 |
 
 The coarse pass uses a slightly softer k but wider max step to classify
-quickly; the fine pass takes smaller steps around the disk and strong field.
+quickly; the fine pass keeps the original 0.045 k through the strong field
+(including the photon sphere and inner disk) and coarsens toward 0.16 on the
+long approach and escape legs, where the spacetime is nearly flat. This cuts
+fine step counts substantially while preserving photon-ring accuracy.
 If a coarse ray is still unresolved/active after 96 steps it is appended to the
 active list; fine rays stop at 256 steps with no sky contribution.
 
@@ -122,9 +125,11 @@ Band checks differ by pass:
 - Coarse: `disk_lo = r_isco * 0.97`, `disk_hi = r_out * 1.03` (conservative
   expanded band), plus near-plane safety: if
   `|y_prev| < margin || |y_curr| < margin` where
-  `margin = max(0.3*rs, 0.5*length(state.v)*dt)`, check cylindrical radii
-  `length(xz)` of prev/next against `[disk_lo, disk_hi]`; if any in band, mark
-  active for fine pass.
+  `r_min = max(min(r_curr, r_next) - 0.5*length(state.v)*dt, 2.4*rs)`,
+  `accel = 1.5*rs*h2 / r_min^5`,
+  `margin = max(0.02*rs, 2.0*accel*dt*dt)` (bounds the curvature bow of the
+  segment), check cylindrical radii `length(xz)` of prev/next against
+  `[disk_lo, disk_hi]`; if any in band, mark active for fine pass.
 - Fine: exact `r_isco <= r_hit <= r_out`. On hit:
   - `shade = disk_shade(x_hit, normalize(next.v), r_hit)`
   - `color += transmittance * shade.emission`
@@ -320,8 +325,9 @@ Disk texture is purely procedural; no external textures.
    - Layer B: cells `(280, 140)`, probability 0.22, brightness 0.45, seed 71.3
 3. `star_layer(uv, cells_x, cells_y, probability, brightness, seed)`:
    - `star_gain = clamp(preset.star_density, 0, 2)`; return 0 if `<= 0`.
-   - `p = uv * vec2(cells_x, cells_y)`; `cell = floor(p)`; check 3×3 neighbor
-     cells (`ox,oy ∈ {-1,0,1}`).
+   - `p = uv * vec2(cells_x, cells_y)`; `cell = floor(p)`; check the current
+     cell plus an edge neighbor only when the fractional coordinate is within
+     0.04 of that boundary (other neighbors are below the Gaussian tail).
    - Wrap x: `cx = c.x - floor(c.x / cells_x) * cells_x`.
    - `h = hash33(vec3(cx, c.y, seed))`; if `h.x < clamp(probability,0,1)`:
      - `h2 = hash33(vec3(cx, c.y, seed + 19.19))`
@@ -330,8 +336,10 @@ Disk texture is purely procedural; no external textures.
      - `delta = p - center`
      - `falloff = exp(-dot(delta,delta) * 140.0)`
      - `temp = mix(2500.0, 12000.0, h.y)`
-     - `mag = (0.25 + 0.75 * pow(h.z, 3.0)) * brightness * star_gain`
-     - accumulate `blackbody_linear(temp) * (falloff * mag)`
+     - `mag = (0.25 + 0.75 * h.z^3) * brightness * star_gain`
+     - accumulate `star_color(temp) * (falloff * mag)`, where `star_color` is
+       a piecewise cubic fit of the LUT over 2500–12000 K (split at 6500 K,
+       error <0.5%) avoiding a dynamically indexed const LUT in the loop.
 4. Faint Milky Way-like band:
    - `band_normal = normalize(vec3(0.42, 0.78, -0.46))`
    - `lat = dot(d, band_normal)`
