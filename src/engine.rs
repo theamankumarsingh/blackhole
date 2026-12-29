@@ -24,10 +24,14 @@ use crate::preset::BlackHolePreset;
 use crate::shaders;
 use crate::workgroup::{dispatch_2d, pixels, WorkgroupSize, WG_16X16, WG_8X8};
 
-/// Below this pixel count the extra finalize pass and indirect dispatch cost
-/// more than the fine steps compaction saves, so the geodesic shader runs as a
-/// direct 2D tile dispatch instead.
-pub const COMPACTION_BYPASS_PIXELS: u32 = 640 * 360;
+/// Below or at this pixel count the extra coarse pass, finalize pass, and
+/// indirect dispatch cost more than the fine steps compaction saves, so the
+/// geodesic shader runs as a direct 2D tile dispatch instead. With the
+/// adaptive radius-dependent fine step the direct path is faster and more
+/// accurate at every supported tier through 4K; the compaction path remains
+/// built and validated by the native tests. Strict `>` means 4K itself also
+/// bypasses.
+pub const COMPACTION_BYPASS_PIXELS: u32 = crate::layout::MAX_PIXELS;
 
 const COARSE_MAX_STEPS: u32 = 96;
 const FINE_MAX_STEPS: u32 = 256;
