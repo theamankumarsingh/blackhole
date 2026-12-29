@@ -10,3 +10,10 @@ pub mod physics;
 pub mod preset;
 pub mod shaders;
 pub mod workgroup;
+
+#[cfg(target_arch = "wasm32")]
+mod input;
+#[cfg(target_arch = "wasm32")]
+mod platform;
+#[cfg(target_arch = "wasm32")]
+mod ui;
