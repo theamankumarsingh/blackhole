@@ -1,6 +1,15 @@
 // Fine geodesic integration pass. Runs over the compacted active-pixel list
 // when compaction is enabled, otherwise over the full 2D viewport.
 
+// Adaptive fine step: keep the original high-accuracy k in the strong field
+// near the photon sphere, and coarsen the step on the long approach/escape
+// legs where the spacetime is nearly flat.
+fn fine_step(r: f32, rs: f32) -> f32 {
+    let blend = smoothstep(2.0 * rs, 6.0 * rs, r);
+    let k = mix(0.045, 0.16, blend);
+    return clamp(k * (r - 0.8 * rs), 0.004, 3.0);
+}
+
 @compute @workgroup_size({{WG_X}}, {{WG_Y}})
 fn geodesic_main(
     @builtin(global_invocation_id) gid: vec3<u32>,
@@ -49,6 +58,7 @@ fn geodesic_main(
     var color = vec3<f32>(0.0, 0.0, 0.0);
     var transmittance = 1.0;
     var step_idx = 0u;
+    var r_curr = length(state.x);
 
     loop {
         if (step_idx >= max_steps) {
@@ -57,8 +67,7 @@ fn geodesic_main(
             break;
         }
 
-        let r_curr = length(state.x);
-        let dt = adaptive_step(r_curr, rs, 0.045, 0.004, 1.25);
+        let dt = fine_step(r_curr, rs);
         let next_state = rk4_step(state, h2, rs, dt);
 
         let y_prev = state.x.y;
@@ -90,6 +99,7 @@ fn geodesic_main(
         }
 
         state = next_state;
+        r_curr = r_next;
         step_idx = step_idx + 1u;
     }
 
