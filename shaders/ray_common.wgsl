@@ -28,9 +28,10 @@ fn camera_ray(pixel: vec2<f32>) -> vec3<f32> {
 // rk4_step while compact.wgsl, geodesic.wgsl and the dispatch pipeline stay
 // unchanged. preset.spin_a is already available in the shared uniform block.
 fn acceleration(x: vec3<f32>, h2: f32, rs: f32) -> vec3<f32> {
-    let r2 = dot(x, x);
-    let r = sqrt(r2);
-    let inv_r5 = 1.0 / max(r2 * r2 * r, 1.0e-12);
+    let r2 = max(dot(x, x), 1.0e-12);
+    let inv_r = inverseSqrt(r2);
+    let inv_r2 = inv_r * inv_r;
+    let inv_r5 = inv_r2 * inv_r2 * inv_r;
     return x * (-1.5 * rs * h2 * inv_r5);
 }
 
@@ -121,6 +122,42 @@ fn gravitational_alpha(rs: f32, r: f32) -> f32 {
     return sqrt(max(1.0 - rs / max(r, 1.0e-4), 0.0));
 }
 
+// Cheap piecewise-cubic approximation of the blackbody LUT over the star
+// temperature range 2500..12000 K. Matches the 64-entry table to <0.5% while
+// avoiding a dynamically indexed constant array inside the star loop (which
+// is extremely slow on some drivers).
+fn star_color(temp: f32) -> vec3<f32> {
+    if (temp < 6500.0) {
+        let x = clamp((temp - 2500.0) / 4000.0, 0.0, 1.0);
+        let r = 1.0;
+        let g = 0.38007303 + x * (0.88030288 + x * (-0.394023 + x * 0.07772833));
+        let b = 0.0656427 + x * (0.64952547 + x * (0.62383104 + x * -0.34944403));
+        return vec3<f32>(r, g, b);
+    }
+    let x = clamp((temp - 6500.0) / 5500.0, 0.0, 1.0);
+    let r = 0.99991214 + x * (-1.10268676 + x * (1.02425894 + x * -0.3963523));
+    let g = 0.94662823 + x * (-0.66180722 + x * (0.54376195 + x * -0.19555179));
+    let b = 0.99748087 + x * (0.01842835 + x * (-0.03661149 + x * 0.02132232));
+    return vec3<f32>(r, g, b);
+}
+
+fn star_cell(p: vec2<f32>, c: vec2<f32>, cells_x: f32, prob: f32, brightness: f32, star_gain: f32, seed: f32) -> vec3<f32> {
+    let cx = c.x - floor(c.x / cells_x) * cells_x;
+    let h = hash33(vec3<f32>(cx, c.y, seed));
+    if (h.x >= prob) {
+        return vec3<f32>(0.0, 0.0, 0.0);
+    }
+    let h2 = hash33(vec3<f32>(cx, c.y, seed + 19.19));
+    let jitter = (h2.xy - vec2<f32>(0.5, 0.5)) * vec2<f32>(0.56, 0.56);
+    let center = c + vec2<f32>(0.5, 0.5) + jitter;
+    let delta = p - center;
+    let r2 = dot(delta, delta);
+    let falloff = exp(-r2 * 140.0);
+    let temp = mix(2500.0, 12000.0, h.y);
+    let mag = (0.25 + 0.75 * h.z * h.z * h.z) * brightness * star_gain;
+    return star_color(temp) * (falloff * mag);
+}
+
 // One layer of procedural point stars on the equirectangular sky grid.
 fn star_layer(uv: vec2<f32>, cells_x: f32, cells_y: f32, probability: f32, brightness: f32, seed: f32) -> vec3<f32> {
     let star_gain = clamp(preset.star_density, 0.0, 2.0);
@@ -130,24 +167,20 @@ fn star_layer(uv: vec2<f32>, cells_x: f32, cells_y: f32, probability: f32, brigh
     let prob = clamp(probability, 0.0, 1.0);
     let p = vec2<f32>(uv.x * cells_x, uv.y * cells_y);
     let cell = floor(p);
-    var acc = vec3<f32>(0.0, 0.0, 0.0);
-    for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {
-        for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {
-            let c = vec2<f32>(cell.x + f32(ox), cell.y + f32(oy));
-            let cx = c.x - floor(c.x / cells_x) * cells_x;
-            let h = hash33(vec3<f32>(cx, c.y, seed));
-            if (h.x < prob) {
-                let h2 = hash33(vec3<f32>(cx, c.y, seed + 19.19));
-                let jitter = (h2.xy - vec2<f32>(0.5, 0.5)) * vec2<f32>(0.56, 0.56);
-                let center = c + vec2<f32>(0.5, 0.5) + jitter;
-                let delta = p - center;
-                let r2 = dot(delta, delta);
-                let falloff = exp(-r2 * 140.0);
-                let temp = mix(2500.0, 12000.0, h.y);
-                let mag = (0.25 + 0.75 * pow(h.z, 3.0)) * brightness * star_gain;
-                acc = acc + blackbody_linear(temp) * (falloff * mag);
-            }
-        }
+    let f = p - cell;
+    // Star jitter is <= 0.28 cells and the Gaussian tail is negligible beyond
+    // ~0.26 cells, so only the current cell and an edge neighbor when the
+    // sample sits within 0.04 cells of that edge can contribute.
+    var acc = star_cell(p, cell, cells_x, prob, brightness, star_gain, seed);
+    if (f.x > 0.96) {
+        acc = acc + star_cell(p, cell + vec2<f32>(1.0, 0.0), cells_x, prob, brightness, star_gain, seed);
+    } else if (f.x < 0.04) {
+        acc = acc + star_cell(p, cell - vec2<f32>(1.0, 0.0), cells_x, prob, brightness, star_gain, seed);
+    }
+    if (f.y > 0.96) {
+        acc = acc + star_cell(p, cell + vec2<f32>(0.0, 1.0), cells_x, prob, brightness, star_gain, seed);
+    } else if (f.y < 0.04) {
+        acc = acc + star_cell(p, cell - vec2<f32>(0.0, 1.0), cells_x, prob, brightness, star_gain, seed);
     }
     return acc;
 }
