@@ -4,5 +4,7 @@
 //! build and test on the host. The WebGPU runtime is compiled for wasm32 only.
 
 pub mod layout;
+pub mod physics;
 pub mod preset;
+pub mod shaders;
 pub mod workgroup;
