@@ -1,0 +1,13 @@
+# Rust build output
+/target/
+**/*.rs.bk
+pkg/
+
+# Trunk and static site output
+/dist/
+
+# Editor and OS files
+.DS_Store
+.idea/
+.vscode/
+*.swp

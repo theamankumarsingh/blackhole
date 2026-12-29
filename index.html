@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="theme-color" content="#000000">
+    <title>BLACKHOLE</title>
+    <link data-trunk rel="css" href="style.css">
+    <link data-trunk rel="rust" href="Cargo.toml">
+  </head>
+  <body>
+    <canvas id="viewport" aria-label="Black hole simulation"></canvas>
+
+    <header class="hud">
+      <div class="brand">BLACKHOLE</div>
+      <button id="settings-toggle" class="settings-toggle" type="button" aria-expanded="false" aria-controls="settings-drawer">SETTINGS</button>
+    </header>
+
+    <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
+
+    <aside id="settings-drawer" class="drawer" aria-hidden="true" aria-label="Settings">
+      <div class="drawer-scroll">
+        <div class="drawer-head">
+          <h2>SETTINGS</h2>
+          <button id="drawer-close" class="drawer-close" type="button" aria-label="Close settings">CLOSE</button>
+        </div>
+
+        <div class="setting">
+          <label class="toggle-row" for="auto-optimize">
+            <span class="row-label">AUTO-OPTIMIZE</span>
+            <input id="auto-optimize" type="checkbox" checked>
+            <span class="switch" aria-hidden="true"></span>
+          </label>
+          <p class="note">Adjusts render tier automatically to hold the target frame rate.</p>
+        </div>
+
+        <div class="setting">
+          <label class="select-row" for="tier-select">
+            <span class="row-label">QUALITY TIER</span>
+            <select id="tier-select" disabled>
+              <option value="0">144p @ 30</option>
+              <option value="1">144p @ 60</option>
+              <option value="2">240p @ 30</option>
+              <option value="3">240p @ 60</option>
+              <option value="4">360p @ 30</option>
+              <option value="5">480p @ 30</option>
+              <option value="6">360p @ 60</option>
+              <option value="7">540p @ 30</option>
+              <option value="8">480p @ 60</option>
+              <option value="9">720p @ 30</option>
+              <option value="10">540p @ 60</option>
+              <option value="11">720p @ 60</option>
+              <option value="12" selected>1080p @ 30</option>
+              <option value="13">1080p @ 60</option>
+              <option value="14">4K @ 30</option>
+              <option value="15">4K @ 60</option>
+            </select>
+          </label>
+          <p class="note">Manual tier is used when Auto-Optimize is off.</p>
+        </div>
+
+        <div class="setting">
+          <label class="toggle-row" for="telemetry-toggle">
+            <span class="row-label">TELEMETRY</span>
+            <input id="telemetry-toggle" type="checkbox">
+            <span class="switch" aria-hidden="true"></span>
+          </label>
+        </div>
+
+        <div id="telemetry" class="telemetry" hidden>
+          <div class="telemetry-row"><span class="telemetry-label">TIER</span><span id="telemetry-tier">--</span></div>
+          <div class="telemetry-row"><span class="telemetry-label">WORKGROUP</span><span id="telemetry-workgroup">--</span></div>
+          <div class="telemetry-row"><span class="telemetry-label">COMPACTION</span><span id="telemetry-compaction">--</span></div>
+          <div class="telemetry-row"><span class="telemetry-label">GPU TIME</span><span id="telemetry-gpu">--</span></div>
+          <div class="telemetry-row"><span class="telemetry-label">FPS</span><span id="telemetry-fps">--</span></div>
+        </div>
+
+        <h3>EXPERIMENTAL</h3>
+
+        <div class="setting">
+          <label class="number-row" for="doppler-exp">
+            <span class="row-label">DOPPLER EXPONENT p</span>
+            <input id="doppler-exp" type="number" min="0" max="6" step="0.1" value="4.0" inputmode="decimal">
+          </label>
+          <p class="note">4.0 is bolometric intensity. 3.0 is specific intensity at fixed frequency.</p>
+        </div>
+
+        <div class="setting">
+          <label class="number-row is-disabled" for="spin-a">
+            <span class="row-label">KERR SPIN a</span>
+            <input id="spin-a" type="number" min="0" max="0.998" step="0.01" value="0.00" disabled>
+          </label>
+          <p class="note">Reserved interface placeholder. The current build renders Schwarzschild only.</p>
+        </div>
+
+        <button id="reset-view" class="text-button" type="button">RESET VIEW</button>
+
+        <p class="hint">DRAG TO ORBIT. SCROLL OR PINCH TO ZOOM.</p>
+      </div>
+    </aside>
+
+    <div id="unsupported" class="unsupported" hidden role="alert">
+      <div class="unsupported-inner">
+        <p class="unsupported-title">WebGPU not supported in this browser</p>
+        <p id="unsupported-detail" class="unsupported-detail">Use a current version of Chrome, Edge, Safari, or Firefox with WebGPU enabled.</p>
+      </div>
+    </div>
+
+    <noscript>BLACKHOLE requires JavaScript and WebGPU.</noscript>
+  </body>
+</html>

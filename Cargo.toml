@@ -1,0 +1,55 @@
+[package]
+name = "blackhole"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Browser-only relativistic black hole simulator built with Rust, WebAssembly, wgpu and WGSL."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+bytemuck = { version = "1.25", features = ["derive"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+console_error_panic_hook = "0.1"
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+wgpu = { version = "24.0.5", default-features = false, features = ["webgpu", "wgsl"] }
+web-sys = { version = "0.3", features = [
+    "console",
+    "AddEventListenerOptions",
+    "Document",
+    "DomRect",
+    "Element",
+    "Event",
+    "EventTarget",
+    "HtmlButtonElement",
+    "HtmlCanvasElement",
+    "HtmlElement",
+    "HtmlInputElement",
+    "HtmlOptionElement",
+    "HtmlSelectElement",
+    "Navigator",
+    "PointerEvent",
+    "ResizeObserver",
+    "ResizeObserverEntry",
+    "Window",
+    "WheelEvent",
+] }
+
+[dev-dependencies]
+naga = { version = "24.0", features = ["wgsl-in"] }
+pollster = "0.4"
+# Native offscreen pipeline test. It skips cleanly when no Vulkan adapter exists.
+wgpu = { version = "24.0.5", default-features = false, features = ["wgsl"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+opt-level = 1
