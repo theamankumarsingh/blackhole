@@ -273,7 +273,10 @@ impl Engine {
             .ok_or_else(|| "The canvas surface is not compatible with this adapter.".to_string())?;
         config.format = format;
         config.present_mode = PresentMode::Fifo;
-        config.desired_maximum_frame_latency = 2;
+        // Keep only a single frame of present latency where supported. This
+        // reduces touch/orbit input lag and makes frame pacing/backpressure
+        // reflect GPU load more promptly on mobile drivers (notably Safari).
+        config.desired_maximum_frame_latency = 1;
         config.usage = TextureUsages::RENDER_ATTACHMENT;
         if let Some(alpha) = caps.alpha_modes.first() {
             config.alpha_mode = *alpha;

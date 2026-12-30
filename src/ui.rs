@@ -1,8 +1,8 @@
 //! Footer bindings and an independent UI refresh loop.
 //!
 //! DOM work never runs inside the simulation render tick. The app publishes a
-//! small snapshot and the UI refreshes at the current simulation tier's cadence
-//! (30 or 60 fps) before simulation pacing, writing only values that changed.
+//! small snapshot and the UI refreshes at the fixed 60 fps simulation cadence
+//! before simulation pacing, writing only values that changed.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -11,7 +11,7 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 use web_sys::{Element, Event, EventTarget, HtmlElement, HtmlSelectElement};
 
-use crate::adaptive::{DEFAULT_TIER, TIERS};
+use crate::adaptive::{DEFAULT_TIER, MIN_GOOD_FPS, TIERS};
 use crate::engine::COMPACTION_BYPASS_PIXELS;
 use crate::platform;
 use crate::workgroup::{pixels, WorkgroupSize, WG_8X8};
@@ -202,9 +202,10 @@ impl TelemetryView {
         }
 
         let tier = &TIERS[tier_index];
-        let target_fps = tier.fps as f32;
+        // The engine always targets 60 fps; 50 fps is the minimum acceptable
+        // delivered rate. A small tolerance avoids flicker right at the edge.
         let fps_known = snap.measured_fps > 0.0;
-        let meets_target = snap.measured_fps + 1.0 >= target_fps;
+        let meets_target = snap.measured_fps + 0.5 >= MIN_GOOD_FPS;
         let desired_state = if snap.adaptive_performance {
             if self.synced_fps_adaptive {
                 if tier_index > self.synced_fps_tier {
@@ -215,29 +216,27 @@ impl TelemetryView {
                     self.flash_until_ms = now_ms + FPS_FLASH_MS;
                 }
             }
-            if !self.flash_state.is_empty() && now_ms < self.flash_until_ms {
+            if tier_index == 0 && fps_known && !meets_target {
+                // On the lowest resolution with no headroom left, stay red.
+                self.flash_state = "";
+                "bad"
+            } else if !self.flash_state.is_empty() && now_ms < self.flash_until_ms {
                 self.flash_state
             } else {
                 self.flash_state = "";
-                if tier_index == 0 && fps_known && !meets_target {
-                    "bad"
-                } else {
-                    ""
-                }
+                ""
             }
         } else {
             self.flash_state = "";
             self.flash_until_ms = 0.0;
             if !fps_known {
                 ""
-            } else if !meets_target {
-                if tier_index == 0 {
-                    "bad"
-                } else {
-                    "warn"
-                }
-            } else {
+            } else if meets_target {
                 "good"
+            } else if tier_index == 0 {
+                "bad"
+            } else {
+                "warn"
             }
         };
         self.apply_fps_state(desired_state);
@@ -379,9 +378,9 @@ impl Ui {
     }
 
     /// Called from the app's rAF callback before the simulation pacing gate.
-    /// Refreshes at the current simulation tier's target cadence (30 or 60
-    /// fps) using the same 3 ms rAF jitter tolerance as the simulation pacing
-    /// gate, while event handlers keep controls immediately responsive.
+    /// Refreshes at the fixed 60 fps simulation cadence using the same 3 ms
+    /// rAF jitter tolerance as the simulation pacing gate, while event handlers
+    /// keep controls immediately responsive.
     pub fn refresh(&self, interval_ms: f64, now_ms: f64) {
         let gate = (interval_ms - 3.0).max(0.0);
         let last = self.last_refresh_ms.get();

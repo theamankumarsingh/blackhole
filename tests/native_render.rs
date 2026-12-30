@@ -787,7 +787,7 @@ fn offscreen_pipeline_renders_on_native_vulkan() {
     let resources = build(&gpu, TextureFormat::Rgba8UnormSrgb);
 
     // 8x8 compaction path at a small tier (fast on software Vulkan).
-    let small_tier = TIERS[6]; // 480p @ 30, 854x480
+    let small_tier = TIERS[3]; // 480p, 854x480
     let compact = render_frame(&gpu, &resources, &small_tier, &preset, WG_8X8, true, 1.5);
     let (mean, max, nonblack, bright) = image_stats(&compact);
     eprintln!(
@@ -822,7 +822,7 @@ fn offscreen_pipeline_renders_on_native_vulkan() {
     );
 
     // Direct (compaction bypassed) path on a non-divisible tier at 8x8.
-    let tiny_tier = TIERS[2]; // 240p @ 30, 426x240
+    let tiny_tier = TIERS[1]; // 240p, 426x240
     let direct = render_frame(&gpu, &resources, &tiny_tier, &preset, WG_8X8, false, 1.5);
     let (mean_d, max_d, nonblack_d, _) = image_stats(&direct);
     eprintln!("8x8 direct 426x240: mean={mean_d:.2} max={max_d:.0} nonblack={nonblack_d}");
@@ -832,7 +832,7 @@ fn offscreen_pipeline_renders_on_native_vulkan() {
 
     // A 1080p frame for visual inspection when a real GPU is present. On
     // software Vulkan this is still acceptable for a one-off check.
-    let full_tier = TIERS[12];
+    let full_tier = TIERS[6]; // 1080p
     let full = render_frame(&gpu, &resources, &full_tier, &preset, WG_8X8, true, 1.5);
     let (mean_f, max_f, nonblack_f, bright_f) = image_stats(&full);
     eprintln!(

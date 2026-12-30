@@ -133,7 +133,7 @@ Mesh-less ray workgroup selection:
 
 Compaction condition: `pixels(tw, th) > COMPACTION_BYPASS_PIXELS` where
 `COMPACTION_BYPASS_PIXELS = MAX_PIXELS = 8,294,400` (4K). Strict `>`. Every
-supported tier 0–15 (through 4K) bypasses and uses the direct geodesic dispatch;
+supported tier 0–7 (through 4K) bypasses and uses the direct geodesic dispatch;
 only resolutions above 4K would compact. The compaction shaders remain built
 and are exercised by the native tests.
 

@@ -30,10 +30,10 @@ A browser-only relativistic black hole simulator:
 - Renders a thin Keplerian accretion disk with Doppler beaming, gravitational
   redshift, blackbody color, procedural sheared texture, procedural sky
 - HDR linear output in `Rgba16Float` -> separable Gaussian bloom -> ACES tone map
-- Adaptive 16-tier MP/s-sorted quality list starting at 144p@30, climbing
-  linearly then continuously adapting up/down with presented frame pacing (FPS)
-  plus GPU timestamp telemetry and frame-time hysteresis; workgroup-size probe
-  (8x8 vs 16x16) and two-stage coarse classification + active-pixel compaction
+- Fixed 60 fps target with an 8-tier resolution-only ladder starting at 144p,
+  using predictive GPU timestamp cost-per-pixel jumps plus frame-pacing/GPU
+  hysteresis to hold 50–60+ fps; workgroup-size probe (8x8 vs 16x16) and
+  two-stage coarse classification + active-pixel compaction
 
 License: MIT, Copyright (c) 2026 Aman Kumar Singh.
 
@@ -100,7 +100,7 @@ Release profile: `opt-level = "s"`, `lto = true`, `codegen-units = 1`,
 | `src/layout.rs` | all | Shared Rust/WGSL uniform layouts, bind-group indices, render-target ceilings, counter slots, timestamp/readback constants. Layout tests verify sizes/offsets. |
 | `src/preset.rs` | all | `#[repr(C)]` 64-byte `BlackHolePreset` physical preset, default, `sanitize()`, layout/default/sanitize tests. |
 | `src/physics.rs` | all | Pure-Rust reference formulas mirroring WGSL + embedded 64-entry blackbody LUT + unit tests, including WGSL/Rust LUT parity test. |
-| `src/adaptive.rs` | all | 16 MP/s-sorted quality tiers and continuous frame-time `AdaptiveController` state machine; extensive unit tests for initial climb, continuous up/down adaptation, hysteresis, clamping, and invalid samples. |
+| `src/adaptive.rs` | all | 8 resolution tiers (fixed 60 fps target) and predictive `AdaptiveController` state machine with frame-pacing/GPU hysteresis, backoff, and unit tests. |
 | `src/camera.rs` | all | `OrbitCamera` yaw/pitch/distance orbit camera with target/live easing, zoom, pinch, reset, pose basis; tests for framing, orthonormality, clamps. |
 | `src/workgroup.rs` | all | `WorkgroupSize` (`8x8`, `16x16`), capability check, ceil division, 2D/compact dispatch math, pixel/linear-id helpers; tests. |
 | `src/shaders.rs` | all | WGSL assembly with `include_str!`, `{{WG_X}}`/`{{WG_Y}}` token substitution, Naga validation tests for all variants. |
@@ -186,8 +186,8 @@ Element IDs expected by Rust:
   `telemetry-gpu`, `telemetry-fps`
 - Footer right: `performance-mode` button (`ADAPTIVE PERFORMANCE` /
   `MANUAL PERFORMANCE`), `performance-config` value showing `<tier label>`
-  in adaptive mode, `tier-select` native select with 16 options `0..15`
-  (visible only in manual mode), default selected `0` = `144p @ 30`
+  in adaptive mode, `tier-select` native select with 8 options `0..7`
+  (`144p` through `4K`, visible only in manual mode), default selected `0` = `144p`
 - Unsupported overlay: `unsupported` (hidden, `role="alert"`),
   `unsupported-detail`
 
@@ -203,7 +203,7 @@ transitions; safe-area insets honored.
 `UiState` defaults:
 
 - `adaptive_performance = true`
-- `manual_tier = DEFAULT_TIER = 0` (`144p @ 30`)
+- `manual_tier = DEFAULT_TIER = 0` (`144p`)
 - `telemetry_enabled = false`
 - dirty flags `adaptive_dirty`, `tier_dirty = false`
 
@@ -220,11 +220,15 @@ UI DOM updates are decoupled from the render tick and from simulation pacing.
 The app only writes a small copyable `UiSnapshot` (`tier_index`, adaptive flag,
 target FPS, workgroup, probe, counters, GPU EMA, timestamps-working flag,
 measured FPS) to a shared `Rc<RefCell<_>>`. `Ui::refresh(interval_ms, now_ms)`
-is called at the start of every rAF tick before the simulation pacing gate and
-is gated to the current simulation tier's cadence (30 fps tier -> 30 Hz UI,
-60 fps tier -> 60 Hz UI) with the same 3 ms jitter tolerance as the simulation
-pacing gate. `TelemetryView` caches all element references at startup, syncs
-footer controls/telemetry only when values change, and toggles
+is called at the start of every rAF tick before the simulation pacing gate,
+after display-period estimation, and is gated to the paced 60 fps cadence with
+the same 3 ms jitter tolerance as simulation pacing. Footer status colors
+(`data-fps` on `performance-config`/`tier-select`): adaptive is white when
+stable, flashes green on an upward resolution jump, flashes yellow on a
+downward jump, and stays red at tier 0 below 50 fps; manual is green when the
+selected resolution reaches 50–60+ fps, yellow when it falls short, and red at
+tier 0 below 50 fps. `TelemetryView` caches all element references at startup,
+syncs footer controls/telemetry only when values change, and toggles
 `performance-config` vs `tier-select` visibility based on adaptive mode.
 
 ### 4.4 Input (`src/input.rs`)
@@ -289,6 +293,13 @@ Behavior:
 
 ### 4.6 App loop (`src/app.rs`)
 
+Present/pacing telemetry note: the swapchain uses
+`desired_maximum_frame_latency = 1` to reduce mobile input lag and reflect GPU
+backpressure promptly. `UiSnapshot.measured_fps` is submission FPS, capped by
+GPU throughput `1000 / gpu_ema_ms` when live timestamp samples are available,
+so displayed FPS/status reflect actual responsiveness rather than just accepted
+frame submissions.
+
 Constants:
 
 | Constant | Value | Meaning |
@@ -300,25 +311,24 @@ Constants:
 `App::frame(now_ms)` is the rAF pacing gate:
 
 - Return immediately if `platform::is_halted()`.
-- Call `ui.refresh(1000/current_tier.fps, now)` first, before
-  `update_display_period` and the simulation pacing gate, so UI updates match
-  the simulation tier cadence (30 or 60 fps) while always being prioritized.
 - Estimate the display refresh period from rAF deltas (minimum delta over a
   rolling 60-rAF window; immediate adoption on first tick or a higher-refresh
-  display) and pass it to `controller.set_display_period_ms()`. This lets the
-  controller distinguish real frame-rate loss from display-quantized pacing
-  (e.g. 30 fps on a 75 Hz panel paces at 40 ms).
+  display) and pass it to `controller.set_display_period_ms()`.
+- Call `ui.refresh(expected_frame_interval_ms, now)` at the paced cadence,
+  before the simulation pacing gate, so UI updates stay prioritized.
 - Initialize `start_ms`, `window_start_ms` on first call.
-- Compute `interval_ms = 1000 / current_tier.fps`; `gate = max(interval_ms - 3, 0)`.
+- Compute `interval_ms = controller.expected_frame_interval_ms()` (display-aware
+  ticks closest to 60 fps, never below 50 fps when available); `gate =
+  max(interval_ms - 3, 0)`.
 - Skip tick if `last_render_ms >= 0 && now_ms - last_render_ms < gate`.
-  This paces 30/60 fps tiers using rAF timestamps with 3 ms jitter tolerance.
+  This locks the engine near 60 fps with 3 ms jitter tolerance.
 - Otherwise `tick(now_ms)`, then outer closure requests next rAF only if not
   halted.
 
 `App::tick(now_ms)` order matters:
 
-1. Compute `raw_dt_ms`: `max(now - last_render, 0.001)` or nominal tier interval
-   on first frame. `paused_gap = raw_dt_ms > 200`. Update `last_render_ms`.
+1. Compute `raw_dt_ms`: `max(now - last_render, 0.001)` or 60 fps target
+   interval on first frame. `paused_gap = raw_dt_ms > 200`. Update `last_render_ms`.
 2. **Apply UI dirty flags before sampling** (takes and clears flags):
    - `adaptive_dirty`: `controller.set_adaptive_performance(enabled)`,
      `pending_sweep = enabled`.
@@ -331,8 +341,9 @@ Constants:
    - If `paused_gap`: `controller.on_pause()`, resync `last_gpu_seq`.
    - Else, if `adaptive_performance && pending_sweep`, call
      `controller.start_sweep()` and clear `pending_sweep`. `pending_sweep`
-     starts true (startup sweep from tier 0) and is set when adaptive
-     performance is enabled. The sweep works with or without GPU timestamps.
+     starts true (startup discovery from tier 0) and is set when adaptive
+     performance is enabled. With usable GPU timing, discovery jumps directly to
+     the best predicted resolution; without timestamps it enters trial upgrades.
    - Consume a fresh GPU timestamp only when `seq != last_gpu_seq` AND
      `gpu_tier_index == current_index` (timestamps are tagged with the tier
      that produced them, so stale old-tier samples are discarded). Feed
@@ -354,8 +365,8 @@ Constants:
    `frames_in_window`; every `>=500 ms` compute
    `measured_fps = frames * 1000 / max(elapsed, 1.0)` and reset window.
 10. Publish the copyable `UiSnapshot`; `ui.refresh()` on the next rAF at the
-    tier cadence syncs controls and telemetry only when values changed. The
-    render tick never touches DOM nodes.
+    paced 60 fps cadence syncs controls and telemetry only when values changed.
+    The render tick never touches DOM nodes.
 
 Telemetry text formats (formatted by `Ui::refresh`):
 
@@ -519,27 +530,20 @@ Tested resolutions: 256×144, 426×240, 640×360, 854×480, 960×540, 1280×720,
 
 ### 5.7 Adaptive quality ladder (`src/adaptive.rs`)
 
-`throughput_mps = width * height * fps / 1_000_000`. Tiers are sorted strictly
-by increasing MP/s (note 360p@60 comes after 480p@30 because 13.824 > 12.298):
+The engine is locked to a 60 fps target; every tier renders at 60 fps and only
+resolution changes. `throughput_mps = width * height * 60 / 1_000_000`. Tiers
+are sorted strictly by increasing pixel count:
 
 | Tier | Label | Resolution | FPS | MP/s | Compaction? |
 | ---: | --- | --- | ---: | ---: | --- |
-| 0 | 144p @ 30 | 256×144 | 30 | 1.106 | bypass (default start) |
-| 1 | 144p @ 60 | 256×144 | 60 | 2.212 | bypass |
-| 2 | 240p @ 30 | 426×240 | 30 | 3.067 | bypass |
-| 3 | 240p @ 60 | 426×240 | 60 | 6.134 | bypass |
-| 4 | 360p @ 30 | 640×360 | 30 | 6.912 | bypass |
-| 5 | 480p @ 30 | 854×480 | 30 | 12.298 | bypass |
-| 6 | 360p @ 60 | 640×360 | 60 | 13.824 | bypass |
-| 7 | 540p @ 30 | 960×540 | 30 | 15.552 | bypass |
-| 8 | 480p @ 60 | 854×480 | 60 | 24.595 | bypass |
-| 9 | 720p @ 30 | 1280×720 | 30 | 27.648 | bypass |
-| 10 | 540p @ 60 | 960×540 | 60 | 31.104 | bypass |
-| 11 | 720p @ 60 | 1280×720 | 60 | 55.296 | bypass |
-| 12 | 1080p @ 30 | 1920×1080 | 30 | 62.208 | bypass |
-| 13 | 1080p @ 60 | 1920×1080 | 60 | 124.416 | bypass |
-| 14 | 4K @ 30 | 3840×2160 | 30 | 248.832 | bypass |
-| 15 | 4K @ 60 | 3840×2160 | 60 | 497.664 | bypass (max) |
+| 0 | 144p | 256×144 | 60 | 2.212 | bypass (default start) |
+| 1 | 240p | 426×240 | 60 | 6.134 | bypass |
+| 2 | 360p | 640×360 | 60 | 13.824 | bypass |
+| 3 | 480p | 854×480 | 60 | 24.595 | bypass |
+| 4 | 540p | 960×540 | 60 | 31.104 | bypass |
+| 5 | 720p | 1280×720 | 60 | 55.296 | bypass |
+| 6 | 1080p | 1920×1080 | 60 | 124.416 | bypass |
+| 7 | 4K | 3840×2160 | 60 | 497.664 | bypass (max) |
 
 Compaction condition is strict `pixels(tw, th) > COMPACTION_BYPASS_PIXELS`
 where `COMPACTION_BYPASS_PIXELS = MAX_PIXELS = 8,294,400`; all supported tiers
@@ -549,83 +553,106 @@ Controller constants:
 
 | Constant | Value |
 | --- | --- |
-| `DEFAULT_TIER` | 0 (`144p @ 30`) |
-| `MAX_TIER` | 15 (`4K @ 60`) |
-| `EMA_ALPHA` | 0.15 (GPU timestamp EMA) |
+| `DEFAULT_TIER` | 0 (`144p`) |
+| `MAX_TIER` | 7 (`4K`) |
+| `TARGET_FPS` / `TARGET_FRAME_MS` | 60 / 16.667 ms |
+| `MIN_GOOD_FPS` / `MAX_GOOD_FRAME_MS` | 50 / 20 ms |
+| `EMA_ALPHA` | 0.20 (GPU timestamp EMA) |
 | `PACE_TOLERANCE_MS` | 3.0 |
 | `DEFAULT_DISPLAY_PERIOD_MS` | 1000/60 ≈ 16.67 |
-| `LOAD_WINDOW` | 8 normalized load samples |
-| `LOAD_SPIKE_CLAMP` | 1.35 |
-| `DOWNGRADE_HEADROOM` | 1.08 |
-| `DOWNGRADE_FRAMES` | 6 consecutive over-budget samples |
-| `UPGRADE_FRAME_HEADROOM` | 1.05 |
+| `LOAD_WINDOW` / `LOAD_SPIKE_CLAMP` | 8 normalized samples / 1.35 |
+| `DOWNGRADE_LOAD_THRESHOLD` / `UPGRADE_LOAD_THRESHOLD` | 1.15 / 1.08 (normalized to paced/display interval) |
 | `UPGRADE_TARGET_HEADROOM` | 0.85 (predicted next GPU time vs budget) |
-| `UPGRADE_FRAMES` | 20 consecutive healthy headroom samples |
-| `TRIAL_UPGRADE_FRAMES` | 120 healthy frames without GPU timing |
-| `SWEEP_MEASURE_SAMPLES` | 2 frames per probe |
-| `SWEEP_OVER_SAMPLES` | 2 frame-pacing overruns reject a probe |
-| `SWEEP_FIT_HEADROOM` | 1.0 (GPU average must fit budget) |
-| `SWEEP_FRAME_HEADROOM` | 1.15 (frame pacing) |
-| `SWEEP_GPU_WAIT_FRAMES` | 8 (max wait for GPU samples per probe) |
+| `DOWNGRADE_FRAMES` | 3 consecutive over-budget samples |
+| `SEVERE_OVERRUN_RATIO` / `SEVERE_DOWNGRADE_FRAMES` | 2.0 / 2 consecutive frame > 40 ms |
+| `UPGRADE_FRAMES` | 45 consecutive healthy frames with GPU timing |
+| `TRIAL_UPGRADE_FRAMES` | 18 healthy frames without usable GPU timing |
+| `UPGRADE_PROBATION_FRAMES` | 180 frames; downgrade inside it counts as failed upgrade |
+| `UPGRADE_COOLDOWN_FRAMES` | 90 monitored frames after a downgrade before upgrades |
+| `TRIAL_BACKOFF_MAX_SHIFT` | 3 (retry interval doubles up to 8×) |
+| `GPU_STALL_FRAMES` | 60 consecutive missing GPU samples before stalled |
+| `SEARCH_GPU_SAMPLES` / `SWEEP_GPU_WAIT_FRAMES` | 4 samples median / max 10 frames for startup jump |
+| `SETTLE_FRAMES` | 6 frames ignored for pacing decisions after a transition |
+| `GPU_UPGRADE_FAILURE_LOCK` | 1 failed upgrade locks upgrades until reset |
 
 `AdaptiveController` starts at tier 0, `adaptive_performance = true`, no GPU
 EMA, empty load window, zero over/healthy counters, search inactive,
 `display_period_ms = 16.67`.
 
-`expected_frame_interval_ms()` mirrors the app pacing gate with display
-quantization (`budget = 1000/fps`, `gate = max(budget-3,0)`,
-`ticks = max(ceil(gate/display_period),1)`, result `ticks*display_period`).
+`paced_frame_interval_ms(display_period_ms)` caps the period at the 60 fps
+target (so bogus 33 ms first-frame estimates cannot self-throttle the app), then
+picks integer display ticks nearest 60 fps, decrementing ticks when the result
+would exceed 20 ms (50 fps). `expected_frame_interval_ms()` returns this value
+and mirrors the app pacing gate.
 
-`on_frame_sample(frame_ms, gpu_ms: Option<f32>)` has two phases:
+`on_frame_sample(frame_ms, gpu_ms: Option<f32>)` behavior:
 
-**Initial climb (`search_active`, started by `start_sweep()`):**
+**Startup discovery (`search_active`, started by `start_sweep()`):**
 
-- Always resets `current_index` to `DEFAULT_TIER = 0` (144p @ 30), clears
-  metrics and probe measurement.
-- Each probe measures `SWEEP_MEASURE_SAMPLES = 2` frames and waits for 2 GPU
-  samples when `gpu_timing_available` (max `SWEEP_GPU_WAIT_FRAMES = 8`).
-  Probe fails when frame samples exceed `expected * 1.15` twice OR average GPU
-  time exceeds tier budget; otherwise fits.
-- Fit and not at top (index < 15) -> step up exactly one MP/s tier
-  (`probed + 1`) and return `Some(next)`. Fit at 4K60 -> finish climb. Fail ->
-  settle back at previous tier (`probed - 1`, known fit) and finish, or at tier
-  0 stay at the floor. Finishing clears metrics and enters continuous
-  monitoring.
+- Resets `current_index` to `DEFAULT_TIER = 0` (`144p`) and clears metrics.
+- Collects 4 GPU samples (or waits up to 10 frames), takes their median to
+  ignore warmup spikes, and jumps once to the highest tier predicted to fit
+  within `budget * 0.85`. If GPU timestamps are unavailable or stalled, finishes
+  after 2 frames and enters monitoring/trial upgrades.
+- Finishing clears metrics and enters continuous monitoring; a jump sets the
+  90-frame probation window.
 
 **Continuous monitoring (`!search_active`):**
 
-- Every frame updates GPU EMA (alpha 0.15 when sample present) and pushes a
-  clamped normalized load sample into an 8-sample rolling window:
-  `frame_ratio = clamp(frame_ms, expected*1.35)/expected`;
-  `gpu_ratio = clamp(gpu_ms, budget*1.35)/budget`; `load=max(frame_ratio,gpu_ratio)`.
-- `avg_load = window average`. If `avg_load > 1.08`, increment `over_frames`
-  and reset `healthy_frames`; else reset `over_frames`. After 6 consecutive
-  over-budget samples: if index > 0 step down one MP/s tier (`-1`), reset
-  metrics, return `Some(new)`; at index 0 reset metrics and stay.
-- If `avg_load <= 1.05`, increment `healthy_frames`; else reset. When healthy:
-  - With GPU EMA and `healthy_frames >= 20`: extrapolate next tier GPU time by
-    pixel ratio; if `predicted_ms <= next.budget * 0.85`, step up one MP/s tier
-    (`+1`), reset metrics, return `Some(new)`.
-  - Without GPU timing (`!gpu_timing_available`) and
-    `healthy_frames >= 120`: trial-step up one tier, reset metrics, return
-    `Some(new)`. If it fails, the monitor steps back down.
-  - GPU timing enabled but no sample yet waits.
-- The 0.85 upgrade target vs 1.08 downgrade threshold gives hysteresis so the
-  controller climbs/downsteps through the MP/s tier list until stable.
-- Manual mode updates GPU EMA/load telemetry but never transitions. Manual tier
-  selection exposes all tiers directly in the footer selector.
+- Every frame updates the GPU EMA (alpha 0.20, when a valid sample arrives).
+  GPU timing is considered usable only after a real sample has been seen and
+  while samples are not stalled (`GPU_STALL_FRAMES = 60`; `reset_metrics`
+  preserves the missing-sample count so a stall survives transitions).
+  Each monitored frame pushes into an 8-sample rolling window initialized to a
+  full healthy baseline: `load = max(frame_ratio, gpu_ratio)` where
+  `frame_ratio = clamp(frame_ms / display_interval_ms, 0, 1.35)` and (when
+  measured) `gpu_ratio = clamp(gpu_ema_ms / gpu_budget_ms, 0, 1.35)`. This
+  catches GPU backlog on browsers like Safari where frames are still accepted
+  at 60 Hz while the GPU falls behind.
+- `SETTLE_FRAMES = 6` frames after every transition (upgrade, downgrade,
+  startup jump, manual selection, adaptive toggle) ignore pacing/load decisions
+  and only collect GPU samples, so stale queued frames from the old resolution
+  cannot cause a downgrade cascade.
+- Downgrade: average load > 1.15 for 3 consecutive monitored samples, or 2
+  consecutive severe frames > 40 ms, steps down **exactly one tier**. Noisy
+  single GPU spikes are absorbed by the EMA/window. At tier 0 reset counters and
+  stay; the UI shows red if fps < 50.
+- Healthy samples (average load `<= 1.08` and no severe frame) increment
+  `healthy_frames`. With usable GPU EMA and `healthy_frames >= upgrade_frames`
+  (45 shifted by failed-upgrade backoff up to 8×), step up **exactly one tier**
+  if the next tier's predicted GPU time is `<= gpu_budget_ms * 0.85`, where
+  `gpu_budget_ms = min(16.67 ms, display_interval_ms)` so high-refresh displays
+  budget against their actual paced frame interval. Without usable GPU timing,
+  trial-step up one tier after 18 healthy frames shifted by the same backoff.
+  After a downgrade, `UPGRADE_COOLDOWN_FRAMES = 90` monitored frames must pass
+  with healthy frames reset before any upgrade can begin, preventing resolution
+  thrashing during camera motion. Runtime transitions are always one tier.
+- A downgrade within `UPGRADE_PROBATION_FRAMES` (180) frames after an upgrade, or
+  any downgrade without an actual GPU measurement, increments the failed-trial
+  count. The first failed upgrade (or first failed unmeasured trial) locks
+  upgrades (`upgrades_locked`) so the build cannot climb/drop or bounce on a
+  timer on browsers such as Safari. A survived probation resets the failure
+  count; manual tier selection, adaptive toggle, or new discovery clears the
+  lock; first/recovered timestamp samples also clear it.
+- Manual mode updates GPU EMA/load telemetry but never transitions.
+- Footer status color: adaptive is white when stable, flashes green on an
+  upward resolution jump, flashes yellow on a downward jump, and stays red at
+  tier 0 below 50 fps; manual is green when meeting 50–60+ fps, yellow when
+  short at a higher tier, and red at tier 0 below 50 fps.
 
 Other methods: `set_adaptive_performance(enabled)` keeps tier, clears metrics,
 cancels search; `select_manual_tier(index)` clamps, clears metrics, cancels
-search; `set_gpu_timing_available`, `set_display_period_ms`, `on_pause` (clears
-metrics and partial probe measurement), `start_sweep`, `sweep_active`,
-`expected_frame_interval_ms`, `average_load_ratio`, `capacity_mps`,
-`over_frames`, `budget_ms`.
+search; `set_gpu_timing_available` (resets stall tracking/EMA when availability
+changes), `gpu_timing_stalled`, `set_display_period_ms`, `on_pause` (clears
+metrics and partial startup discovery), `start_sweep`, `sweep_active`,
+`expected_frame_interval_ms`, `paced_frame_interval_ms`, `average_load_ratio`,
+`capacity_mps`, `over_frames`, `budget_ms`.
 
-UI priority: UI refresh executes first in rAF at the current tier's cadence;
-event handlers update immediately; DOM work uses cached refs and changed-only
-writes; simulation is never throttled by UI activity. Combined UI + simulation
-frame pacing shows up in the load window and triggers adaptive tier changes.
+UI priority: UI refresh executes first in rAF at the paced 60 fps cadence after
+display-period estimation; event handlers update immediately; DOM work uses
+cached refs and changed-only writes; simulation is never throttled by UI
+activity. Combined UI + simulation frame pacing shows up in overrun detection
+and triggers adaptive resolution changes.
 
 ### 5.8 Engine render constants (`src/engine.rs`)
 
@@ -1251,7 +1278,7 @@ The negative `sy` flips NDC Y because WebGPU texture rows start at the top.
 
 ## 9. Tests and validation
 
-### 9.1 Host unit tests (`cargo test --lib` — 51 tests currently)
+### 9.1 Host unit tests (`cargo test --lib` — 60 tests currently)
 
 - `physics`: photon sphere, critical impact parameter, adaptive step scaling and
   clamping, disk crossing edge cases (including zero y), interpolation exactness,
@@ -1260,14 +1287,19 @@ The negative `sy` flips NDC Y because WebGPU texture rows start at the top.
   (peak around 1.36 r_isco), fourth-power bolometric intensity, LUT sampling
   finite/clamped, and **WGSL common LUT/constants parity** (parses
   `shaders/common.wgsl`).
-- `adaptive`: MP/s tier ordering exact MP/s/labels, default tier 0,
-  display-refresh quantization tolerance, initial linear climb from 144p to
-  best MP/s fit, no-GPU frame-pacing climb, GPU-sample waiting, floor clamp,
-  continuous upward stepping when GPU headroom improves, continuous downward
-  stepping when frame time/GPU load worsens, hysteresis/stable no-upgrade
-  without headroom, trial upgrade without GPU timing, single-spike rejection,
-  floor stability, manual mode telemetry/reset, search cancellation, pause
-  handling, invalid-sample ignoring, and 4K60 climb at high capacity.
+- `adaptive`: 8-tier resolution ordering/labels/60 fps targets, default tier 0,
+  paced interval quantization keeping non-60 Hz displays ≥50 fps and capping
+  bogus overestimates, high-refresh paced GPU-budget budgeting, display-period
+  jitter tolerance, startup median-robust GPU fit jump (including straight to
+  4K and warmup-spike rejection), GPU-sample waiting, floor clamp, one-tier
+  upward stepping with headroom, one-tier downward stepping on sustained
+  presented-frame load, frame-pacing downgrade with low GPU time, severe frame
+  fast downgrade, noisy GPU spike rejection with healthy pacing, single-frame
+  spike rejection, alternating dropped-frame detection, hysteresis/stable
+  no-upgrade, trial upgrade without GPU timing, failed-upgrade backoff, GPU
+  timestamp stall fallback and recovery, floor stability, manual mode
+  telemetry/reset, search cancellation, pause handling, and invalid-sample
+  ignoring.
 - `camera`: default pose frames origin, orthonormal basis after orbits, pitch
   clamps, zoom clamps and pinch direction/invalid inputs, reset returns to
   default pose.
@@ -1306,14 +1338,14 @@ Image stats use average RGB `(r+g+b)/3` per pixel: `nonblack` = lum > 8,
 
 Assertions:
 
-- 480p@30 (`TIERS[6]`, 854×480) compaction 8×8, time 1.5:
+- 480p (`TIERS[3]`, 854×480) compaction 8×8, time 1.5:
   `max > 32`, `nonblack > 1000`,
   `counters[0]+counters[1]+counters[2] == 854*480 = 409,920`,
   `counters[3] == 0`; writes `blackhole_854x480.ppm`.
 - Same tier compaction 16×16: `max > 32` and counter conservation.
-- 240p@30 (`TIERS[2]`, 426×240) direct 8×8, time 1.5: `max > 32`,
+- 240p (`TIERS[1]`, 426×240) direct 8×8, time 1.5: `max > 32`,
   `nonblack > 500`; writes `blackhole_426x240.ppm`.
-- 1080p@30 (`TIERS[12]`, 1920×1080) compaction 8×8 (test calls the compaction
+- 1080p (`TIERS[6]`, 1920×1080) compaction 8×8 (test calls the compaction
   path explicitly even though the runtime bypasses it): `max > 32`; writes
   `blackhole_1920x1080.ppm`.
 
@@ -1363,7 +1395,7 @@ Known limitations (also in README):
   to move capable devices higher.
 - Without GPU timestamp support upward discovery uses trial resolution steps
   after a stable interval because paced frame intervals cannot reveal spare GPU
-  headroom directly; decreasing frame time still triggers downward steps.
+  headroom directly; frame pacing and GPU overruns still trigger downward steps.
 - `SHADER_F16` and `SUBGROUP` are probed/requested/reported but unused by
   shader fast paths.
 - Bloom fixed half-resolution target and one separable radius; tuned for clean
@@ -1444,9 +1476,9 @@ Common pitfalls / rules:
     app pause gap >200 ms calls `controller.on_pause()` and discards transient
     timing; UI changes are applied before sampling in `tick()` so manual tier
     takes effect immediately. DOM updates run at the start of every rAF from
-    `UiSnapshot` at the simulation tier cadence (30 or 60 fps) before
-    simulation pacing, never inside the render tick, and canvas size is read
-    from the resize-published cell (no per-frame layout queries).
+    `UiSnapshot` at the paced 60 fps cadence before simulation pacing, never
+    inside the render tick, and canvas size is read from the resize-published
+    cell (no per-frame layout queries).
 17. **Test output dir**: native test writes `/tmp/opencode/*.ppm`; ensure it
     exists and do not commit those artifacts.
 
@@ -1470,7 +1502,7 @@ Common pitfalls / rules:
   `src/adaptive.rs`, `index.html` options/labels and selected default,
   `src/ui.rs`/`src/app.rs` snapshot/timer wiring as needed, tests, README and
   docs tables. Preserve the single `on_frame_sample(frame_ms, gpu_ms)` API and
-  the UI/controller separation (`UiSnapshot` + tier-cadence `Ui::refresh` before simulation pacing).
+  the UI/controller separation (`UiSnapshot` + paced 60 fps `Ui::refresh` before simulation pacing).
 - **Add a pass/binding**: update `src/layout.rs` constants, `src/engine.rs`
   layouts/bind groups/pipelines/dispatch, `tests/native_render.rs` mirror,
   WGSL bindings, Naga tests pass automatically, verify native validation.

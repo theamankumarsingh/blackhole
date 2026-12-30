@@ -66,7 +66,7 @@ Read first:
    (`MAX_PIXELS`, i.e. above 4K; none of the supported tiers): clear counters;
    compact compute dispatch 2D on active wg (workgroup-aggregated
    counters/indices); finalize compute `(1,1,1)`; geodesic indirect dispatch
-   offset 0. Else direct 2D geodesic dispatch (all supported tiers 0–15; no
+   offset 0. Else direct 2D geodesic dispatch (all supported tiers 0–7; no
    counters clear/copy; telemetry says bypassed).
 7. Bloom H and V always 8×8 workgroup over `(ceil(tw/2), ceil(th/2))` using
    preallocated targets `HDR -> bloom_a -> bloom_b`.

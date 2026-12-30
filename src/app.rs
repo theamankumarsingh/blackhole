@@ -7,7 +7,7 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 use web_sys::HtmlCanvasElement;
 
-use crate::adaptive::AdaptiveController;
+use crate::adaptive::{AdaptiveController, PACE_TOLERANCE_MS, TARGET_FRAME_MS};
 use crate::camera::OrbitCamera;
 use crate::engine::{Engine, RenderStatus};
 use crate::gpu_telemetry::SharedGpu;
@@ -142,20 +142,21 @@ impl App {
         if platform::is_halted() {
             return;
         }
-        // Refresh DOM UI at the current simulation tier's cadence (30 or 60
-        // fps) before the simulation pacing gate, so UI updates stay aligned
-        // with simulation frames while remaining prioritized and responsive.
-        let ui_interval_ms = 1000.0 / self.controller.current().fps as f64;
-        self.ui.refresh(ui_interval_ms, now_ms);
+        // The renderer is locked to a 60 fps target. Estimate the display
+        // period first, then refresh DOM UI at the paced cadence before the
+        // simulation pacing gate so UI updates remain prioritized and
+        // responsive.
         self.update_display_period(now_ms);
+        self.ui
+            .refresh(self.controller.expected_frame_interval_ms() as f64, now_ms);
         if self.start_ms < 0.0 {
             self.start_ms = now_ms;
             self.window_start_ms = now_ms;
         }
-        let tier = self.controller.current();
-        let interval_ms = 1000.0 / tier.fps as f64;
-        // Small tolerance absorbs rAF timestamp jitter on 60 Hz displays.
-        let gate = (interval_ms - 3.0).max(0.0);
+        let interval_ms = self.controller.expected_frame_interval_ms() as f64;
+        // Small tolerance absorbs rAF timestamp jitter and display cadence
+        // quantization while keeping the engine locked near 60 fps.
+        let gate = (interval_ms - PACE_TOLERANCE_MS as f64).max(0.0);
         if self.last_render_ms >= 0.0 && now_ms - self.last_render_ms < gate {
             return;
         }
@@ -166,7 +167,7 @@ impl App {
         let raw_dt_ms = if self.last_render_ms >= 0.0 {
             (now_ms - self.last_render_ms).max(0.001)
         } else {
-            1000.0 / self.controller.current().fps as f64
+            TARGET_FRAME_MS as f64
         };
         let paused_gap = raw_dt_ms > PAUSE_GAP_MS;
         self.last_render_ms = now_ms;
@@ -289,6 +290,18 @@ impl App {
         let tier_index = self.controller.current_index();
         let adaptive_performance = self.controller.adaptive_performance();
         let gpu_ema_ms = self.controller.ema_gpu_ms();
+        // Submission fps is not the whole story: WebGPU can accept frames
+        // faster than the GPU finishes them, especially on Safari. When live
+        // GPU timing is available, cap the reported fps by GPU throughput so
+        // telemetry and status color reflect actual responsiveness.
+        let mut reported_fps = self.measured_fps;
+        if live_timestamp {
+            if let Some(ms) = gpu_ema_ms {
+                if ms.is_finite() && ms > 0.0 {
+                    reported_fps = reported_fps.min(1000.0 / ms);
+                }
+            }
+        }
         let mut snap = self.ui_snapshot.borrow_mut();
         snap.tier_index = tier_index;
         snap.adaptive_performance = adaptive_performance;
@@ -297,7 +310,7 @@ impl App {
         snap.counters = counters;
         snap.gpu_ema_ms = gpu_ema_ms;
         snap.timestamps_working = live_timestamp;
-        snap.measured_fps = self.measured_fps;
+        snap.measured_fps = reported_fps;
     }
 }
 

@@ -82,9 +82,9 @@ types in sync with `src/ui.rs`.
   text nodes `#telemetry-tier`, `#telemetry-workgroup`,
   `#telemetry-compaction`, `#telemetry-gpu`, `#telemetry-fps`
 - Footer right: `#performance-mode` button (`ADAPTIVE PERFORMANCE` /
-  `MANUAL PERFORMANCE`), `#performance-config` value showing `[<tier>]` in
-  adaptive mode, `#tier-select` select with 16 options values `0..15` matching
-  `TIERS`, selected `0`, hidden in adaptive and visible in manual mode
+  `MANUAL PERFORMANCE`), `#performance-config` value showing `<tier label>` in
+  adaptive mode, `#tier-select` select with 8 resolution options values `0..7`
+  matching `TIERS`, selected `0`, hidden in adaptive and visible in manual mode
 - Overlay: `#unsupported` hidden `role="alert"`, text `#unsupported-detail`
 - `<noscript>` fallback
 
@@ -103,12 +103,14 @@ so the app loop remains the single writer of controller/preset/camera state.
 DOM updates are decoupled from the render tick: the app writes a copyable
 `UiSnapshot` (tier index, adaptive flag, workgroup/probe, counters, GPU EMA,
 live-timestamp flag, measured FPS) into a shared cell. `Ui::refresh`
-runs at the start of every rAF before simulation pacing and refreshes at the
-current simulation tier cadence (30 fps tier -> 30 Hz UI, 60 fps tier -> 60 Hz
-UI) using the same 3 ms jitter tolerance as the simulation gate. Its
-`TelemetryView` caches all element references at startup, syncs footer controls
-and telemetry only when values change, and switches `performance-config` vs
-`tier-select` visibility with adaptive mode.
+runs at the start of every rAF after display-period estimation and before
+simulation pacing, refreshing at the paced 60 fps cadence using the same 3 ms
+jitter tolerance as the simulation gate. Its `TelemetryView` caches all element
+references at startup, syncs footer controls and telemetry only when values
+change, and switches `performance-config` vs `tier-select` visibility with
+adaptive mode. Footer status color (`data-fps`) is white when adaptive/stable,
+flashes green/yellow on resolution up/down jumps, red at the 144p floor below
+50 fps, and green/yellow/red in manual mode based on meeting 50–60+ fps.
 
 ## 4. Input and camera data flow
 
@@ -156,15 +158,16 @@ shared with resize handlers. `AdaptiveController` is created with
 `frame(now_ms)`:
 
 - If halted, return.
-- Call `ui.refresh(1000/current_tier.fps, now_ms)` first, before simulation
-  pacing, so UI updates match the simulation tier cadence and are prioritized.
 - Estimate display refresh period from rAF deltas (minimum over a 60-rAF
   window; first delta/higher-refresh change adopted immediately) and pass it to
   `controller.set_display_period_ms()`.
+- Call `ui.refresh(controller.expected_frame_interval_ms(), now_ms)` at the
+  paced 60 fps cadence before simulation pacing, so UI updates are prioritized.
 - Initialize timing anchors on first call.
-- `interval = 1000 / current_tier.fps`; `gate = max(interval - 3, 0)`.
-- Skip tick until `now - last_render >= gate`. This lets a 30 fps tier render on
-  every other 60 Hz rAF and absorbs timestamp jitter up to 3 ms.
+- `interval = controller.expected_frame_interval_ms()`; `gate = max(interval - 3, 0)`.
+  Display-aware tick selection keeps the engine near 60 fps and never paces
+  below 50 fps when a faster cadence exists.
+- Skip tick until `now - last_render >= gate`, absorbing timestamp jitter up to 3 ms.
 - `tick(now_ms)` does the work; outer closure reschedules rAF if not halted.
 
 `tick(now_ms)` sequence:
@@ -180,11 +183,11 @@ shared with resize handlers. `AdaptiveController` is created with
 4. Sampling:
    - Pause gap: `controller.on_pause()`, resync last GPU seq.
    - If adaptive performance and `pending_sweep`, call `controller.start_sweep()`
-     and clear pending. Initial linear climb starts at 144p and steps up the
-     MP/s-sorted tier list to the best fit, working with or without GPU
-     timestamps. Afterwards continuous frame-time monitoring steps one tier
-     down on sustained overload and one tier up when measured GPU frame-time
-     headroom allows, settling with hysteresis.
+     and clear pending. Startup discovery begins at 144p; with usable GPU
+     timestamps it takes a median of several samples and jumps once to a
+     conservative fitting resolution, otherwise it enters trial upgrades.
+     Continuous monitoring uses rolling presented-frame load detection and
+     one-tier transitions with health holdoffs and backoff.
    - Consume a fresh GPU sample only when `gpu_sample_seq` advanced AND
      `gpu_tier_index == current_index` (stale old-tier timestamps after tier
      transitions are filtered). Feed `controller.on_frame_sample(raw_dt_ms,
@@ -198,7 +201,7 @@ shared with resize handlers. `AdaptiveController` is created with
    `Skipped` publishes snapshot and returns before frame counters; hard error
    shows unsupported overlay and returns.
 9. Presented frame counters + FPS window (500 ms).
-10. Publish `UiSnapshot`; the next tier-cadence `ui.refresh()` syncs controls
+10. Publish `UiSnapshot`; the next paced-cadence `ui.refresh()` syncs controls
     and telemetry only on changes. The render tick never touches DOM nodes.
 
 Telemetry labels are built in `ui.rs::TelemetryView::sync`:
@@ -242,7 +245,7 @@ One render call:
      pass 1 compact dispatch on active workgroup (workgroup-aggregated
      counters); pass 2 finalize `(1,1,1)`; pass 3 geodesic indirect dispatch at
      offset 0. Timestamp start write on compact pass.
-   - **Direct path** (`tw*th <= MAX_PIXELS`, all tiers 0–15 currently selected):
+   - **Direct path** (`tw*th <= MAX_PIXELS`, all supported tiers 0–7 currently selected):
      geodesic direct 2D dispatch. Timestamp start write on geodesic pass.
    - Bloom H `(ceil(tw/2), ceil(th/2))` with workgroup 8×8, then bloom V.
    - Tonemap render pass draws fullscreen triangle to swapchain, timestamp end

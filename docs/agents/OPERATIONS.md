@@ -150,7 +150,7 @@ controls were removed to keep UI from affecting simulation compositing.
   or next). Tightening these can produce false negatives (missing
   disk/deflection); validate direct-vs-compact image parity when changing them.
 - Compaction is bypassed when `pixels <= MAX_PIXELS = 8,294,400` (strict `>` to
-  enable). All supported tiers 0–15 (through 4K) bypass; only resolutions above
+  enable). All supported tiers 0–7 (through 4K) bypass; only resolutions above
   4K would compact. Telemetry displays "Bypassed at this tier". Only change
   `COMPACTION_BYPASS_PIXELS` in `src/engine.rs`.
 - Counter readback only acquired when compaction active and frame index % 15 ==
@@ -168,55 +168,71 @@ controls were removed to keep UI from affecting simulation compositing.
 - `probe_ran` feature flag/telemetry "(... threads, probed)" appears once
   decision applied in `poll_probe`.
 
-### Adaptive tier oscillates or never adapts
+### Adaptive resolution oscillates or never adapts
 
-- Controller starts at tier 0 (`144p @ 30`) with adaptive performance enabled.
-  The tier list is sorted by increasing MP/s. Adaptive walks this list
-  directly; Manual mode lets the footer selector choose any tier.
-- Initial climb: always starts at tier 0 and steps up one tier at a time. Each
-  probe measures 2 frames (plus waits for 2 GPU samples when timestamps
-  available, max 8 frames); probe fails if two frame samples exceed
-  `expected*1.15` or average GPU time exceeds budget. On failure it settles
-  back on the previous fitting tier (or tier 0 floor). Finishing enters
-  continuous monitoring. GPU timestamps are tagged with tier index so stale
-  old-tier samples after transitions are discarded without settle frames.
-- Continuous monitoring uses an 8-sample rolling window of clamped frame-time
-  load (presented frame interval + GPU timestamp work time when available).
-  - Performance decrease: average load above `1.08` for 6 consecutive samples
-    steps down one tier and keeps stepping down until stable.
-  - Performance increase: after 20 consecutive healthy samples (avg load
-    `<= 1.05`) with predicted next-tier GPU time `<= budget*0.85`, steps up one
-    tier and keeps stepping until no next tier fits. The 0.85/1.08 gap is
-    hysteresis; it settles without oscillating.
-  - No GPU timing: trial-step up after 120 healthy frames; failed trials step
-    back down.
-  - Tier 0 floor stays put on overload.
+- The engine locks to a 60 fps target; only resolution changes. Tiers 0–7 are
+  `144p, 240p, 360p, 480p, 540p, 720p, 1080p, 4K`, all targeting 60 fps. Manual
+  mode lets the footer selector choose any resolution.
+- Startup discovery: starts at tier 0 (`144p`). With usable GPU timestamps it
+  waits for 4 GPU samples (max 10 frames), takes their median to reject warmup
+  spikes, and jumps once to the highest tier predicted within `budget*0.85`.
+  Without timestamps it finishes after 2 frames and uses trial upgrades.
+- Continuous monitoring:
+  - Load uses `max(frame_ratio, gpu_ratio)` in an 8-sample rolling window
+    initialized to a healthy baseline, where
+    `frame_ratio = clamp(frame_ms / display_interval_ms, 0, 1.35)` and when
+    measured `gpu_ratio = clamp(gpu_ema_ms / gpu_budget_ms, 0, 1.35)`. This
+    catches Safari cases where frames are accepted at 60 Hz while GPU work
+    falls behind. Average load > 1.15 for 3 consecutive monitored samples, or 2
+    consecutive severe frames (> 40 ms), steps down exactly one tier.
+  - `SETTLE_FRAMES=6` frames after any transition only collect GPU samples and
+    ignore pacing decisions, preventing stale old-tier queue frames from causing
+    a downgrade cascade.
+  - Upgrade requires 45 consecutive healthy frames (avg load <= 1.08) with GPU
+    timing and predicted next-tier GPU time within 85% of
+    `gpu_budget_ms = min(16.67 ms, display_interval_ms)` (so high refresh
+    displays budget against their actual shorter frame time). Without usable GPU
+    timing it trial-steps one tier after 18 healthy frames. After any downgrade,
+    a 90-frame upgrade cooldown resets healthy counting so orbiting cannot thrash
+    between adjacent resolutions. Any failed upgrade within the 180-frame
+    probation window (or first failed unmeasured trial) locks upgrades until
+    adaptive toggle/manual selection/new discovery or timestamp recovery.
+  - Runtime transitions always move exactly one tier; only startup discovery
+    may jump to a higher starting resolution.
+  - GPU timestamps absent or stalled for 60 consecutive missing samples fall
+    back to the trial path until valid samples resume.
 - Manual mode updates GPU EMA/load telemetry but never transitions; toggling
   adaptive performance or selecting a manual tier clears metrics and cancels
-  any climb.
-- Display-refresh quantization: the app estimates display period from rAF
-  deltas; expected paced interval uses the same 3 ms gate tolerance, so a 30 fps
-  tier on a 75 Hz display (40 ms cadence) is not detected as a slowdown.
+  startup discovery.
+- Display pacing: `paced_frame_interval_ms` caps overestimated display periods
+  at 16.67 ms (so a 33 ms first-frame hitch cannot self-throttle to 30 fps),
+  then picks integer display ticks closest to 60 fps, never below 50 fps when a
+  faster cadence exists (e.g. 75 Hz renders every tick at 75 fps instead of
+  skipping to 37.5 fps).
 - Pause gap >200 ms calls `controller.on_pause()`, discarding transient timing
-  and restarting a partial probe measurement without changing tier.
+  and restarting partial startup discovery without changing tier.
 - Invalid samples (NaN/inf/<=0 frame or GPU) are ignored.
+- Footer status color: adaptive white when stable, flashes green/yellow on
+  resolution up/down jumps, red at tier 0 below 50 fps; manual green when
+  meeting 50–60+ fps, yellow when short at a higher tier, red at tier 0 below
+  50 fps.
 
 ### UI feels slow or lags at high simulation tiers
 
 - UI DOM updates run in `Ui::refresh(interval_ms, now_ms)` at the start of
-  every rAF before the simulation pacing gate, from cached element references
-  and a copyable `UiSnapshot`. UI cadence matches the current simulation tier
-  (30 fps tier -> 30 Hz UI, 60 fps tier -> 60 Hz UI) with the same 3 ms gate
-  tolerance; controls and telemetry sync only when values change. The render
-  tick never touches DOM and never queries layout (`clientWidth/Height` comes
-  from resize handlers). Event handlers update controls immediately.
+  every rAF after display-period estimation and before the simulation pacing
+  gate, from cached element references and a copyable `UiSnapshot`. UI cadence
+  follows the paced 60 fps interval with the same 3 ms gate tolerance; controls
+  and telemetry sync only when values change. The render tick never touches DOM
+  and never queries layout (`clientWidth/Height` comes from resize handlers).
+  Event handlers update controls immediately.
 - Drawer/overlay CSS has no `backdrop-filter` blur over the live canvas and
   uses opaque backgrounds; transitions are transform/opacity only.
 - UI is the highest priority: refresh runs before the simulation pacing gate at
-  the simulation tier cadence, event handlers update controls immediately, and
-  simulation is never throttled by UI activity. Simulation gets the remaining
-  frame budget dynamically; combined UI + simulation overruns show up in frame
-  pacing and trigger adaptation downward.
+  the paced cadence, event handlers update controls immediately, and simulation
+  is never throttled by UI activity. Simulation gets the remaining frame budget
+  dynamically; combined UI + simulation overruns show up in frame pacing and
+  trigger adaptation downward.
 - Telemetry text is rewritten only when a formatted value changes.
 
 ### Shader compile/validation failures
@@ -250,7 +266,7 @@ controls were removed to keep UI from affecting simulation compositing.
   raise capable devices.
 - Without GPU timestamps upward discovery uses trial resolution steps after a
   stable interval because paced frame intervals cannot reveal spare GPU
-  headroom directly; decreasing frame time still triggers downward steps.
+  headroom directly; frame pacing and GPU overruns still trigger downward steps.
 - SHADER_F16 and SUBGROUP are requested/reported but no fast shader paths exist.
 - Bloom uses fixed half-res target and one separable radius/sigma; stylized core
   glow, not physical lens bloom.
