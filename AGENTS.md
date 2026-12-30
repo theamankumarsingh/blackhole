@@ -185,7 +185,7 @@ Element IDs expected by Rust:
   `telemetry-tier`, `telemetry-workgroup`, `telemetry-compaction`,
   `telemetry-gpu`, `telemetry-fps`
 - Footer right: `performance-mode` button (`ADAPTIVE PERFORMANCE` /
-  `MANUAL PERFORMANCE`), `performance-config` value showing `[<tier label>]`
+  `MANUAL PERFORMANCE`), `performance-config` value showing `<tier label>`
   in adaptive mode, `tier-select` native select with 16 options `0..15`
   (visible only in manual mode), default selected `0` = `144p @ 30`
 - Unsupported overlay: `unsupported` (hidden, `role="alert"`),

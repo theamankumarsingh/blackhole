@@ -65,6 +65,8 @@ impl Default for UiSnapshot {
     }
 }
 
+const FPS_FLASH_MS: f64 = 700.0;
+
 struct TelemetryView {
     performance_mode: HtmlElement,
     performance_config: HtmlElement,
@@ -74,6 +76,11 @@ struct TelemetryView {
     synced_tier: usize,
     synced_adaptive: bool,
     synced_telemetry: bool,
+    synced_fps_tier: usize,
+    synced_fps_adaptive: bool,
+    fps_state: &'static str,
+    flash_state: &'static str,
+    flash_until_ms: f64,
     last_mode: String,
     last_config: String,
     last_rows: [String; 5],
@@ -114,6 +121,11 @@ impl TelemetryView {
             synced_tier: DEFAULT_TIER,
             synced_adaptive: true,
             synced_telemetry: false,
+            synced_fps_tier: DEFAULT_TIER,
+            synced_fps_adaptive: true,
+            fps_state: "",
+            flash_state: "",
+            flash_until_ms: 0.0,
             last_mode: String::new(),
             last_config: String::new(),
             last_rows: std::array::from_fn(|_| String::new()),
@@ -127,7 +139,17 @@ impl TelemetryView {
         }
     }
 
-    fn sync(&mut self, snap: &UiSnapshot, state: &UiState) {
+    fn apply_fps_state(&mut self, desired: &'static str) {
+        if self.fps_state != desired {
+            self.performance_config
+                .set_attribute("data-fps", desired)
+                .ok();
+            self.tier_select.set_attribute("data-fps", desired).ok();
+            self.fps_state = desired;
+        }
+    }
+
+    fn sync(&mut self, snap: &UiSnapshot, state: &UiState, now_ms: f64) {
         let tier_index = snap.tier_index.min(TIERS.len() - 1);
         if self.synced_tier != tier_index {
             self.tier_select.set_value(&tier_index.to_string());
@@ -143,7 +165,7 @@ impl TelemetryView {
             self.performance_mode.set_text_content(Some(mode_text));
             self.last_mode = mode_text.to_string();
         }
-        let config_text = format!("[{}]", TIERS[tier_index].label);
+        let config_text = TIERS[tier_index].label.to_string();
         if self.last_config != config_text {
             self.performance_config.set_text_content(Some(&config_text));
             self.last_config = config_text;
@@ -178,11 +200,54 @@ impl TelemetryView {
             platform::set_hidden("telemetry", !state.telemetry_enabled);
             self.synced_telemetry = state.telemetry_enabled;
         }
+
+        let tier = &TIERS[tier_index];
+        let target_fps = tier.fps as f32;
+        let fps_known = snap.measured_fps > 0.0;
+        let meets_target = snap.measured_fps + 1.0 >= target_fps;
+        let desired_state = if snap.adaptive_performance {
+            if self.synced_fps_adaptive {
+                if tier_index > self.synced_fps_tier {
+                    self.flash_state = "good";
+                    self.flash_until_ms = now_ms + FPS_FLASH_MS;
+                } else if tier_index < self.synced_fps_tier {
+                    self.flash_state = "warn";
+                    self.flash_until_ms = now_ms + FPS_FLASH_MS;
+                }
+            }
+            if !self.flash_state.is_empty() && now_ms < self.flash_until_ms {
+                self.flash_state
+            } else {
+                self.flash_state = "";
+                if tier_index == 0 && fps_known && !meets_target {
+                    "bad"
+                } else {
+                    ""
+                }
+            }
+        } else {
+            self.flash_state = "";
+            self.flash_until_ms = 0.0;
+            if !fps_known {
+                ""
+            } else if !meets_target {
+                if tier_index == 0 {
+                    "bad"
+                } else {
+                    "warn"
+                }
+            } else {
+                "good"
+            }
+        };
+        self.apply_fps_state(desired_state);
+        self.synced_fps_tier = tier_index;
+        self.synced_fps_adaptive = snap.adaptive_performance;
+
         if !state.telemetry_enabled {
             return;
         }
 
-        let tier = &TIERS[tier_index];
         let mode = if snap.adaptive_performance {
             "ADAPTIVE"
         } else {
@@ -326,7 +391,7 @@ impl Ui {
         self.last_refresh_ms.set(now_ms);
         let snap = *self.snapshot.borrow();
         let state = self.state.borrow();
-        self.view.borrow_mut().sync(&snap, &state);
+        self.view.borrow_mut().sync(&snap, &state, now_ms);
     }
 
     pub fn state(&self) -> Rc<RefCell<UiState>> {
